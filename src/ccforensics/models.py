@@ -11,6 +11,22 @@ from pydantic import BaseModel, ConfigDict, Field
 logger = logging.getLogger("ccforensics.models")
 
 
+class CacheCreationDetail(BaseModel):
+    """TTL split of cache-creation tokens emitted in ``usage.cache_creation``.
+
+    Present on transcripts written by Claude Code versions that send the
+    1h-cache beta header (``ENABLE_PROMPT_CACHING_1H`` — default on Max
+    subscriptions since 2.1.108). The sum equals ``cache_creation_input_tokens``
+    when both sides are present. Older transcripts omit this sub-object and
+    only carry the top-level total — treated as all-5m for back-compat.
+    """
+
+    model_config = ConfigDict(extra="allow")
+
+    ephemeral_1h_input_tokens: int | None = None
+    ephemeral_5m_input_tokens: int | None = None
+
+
 class UsageStats(BaseModel):
     model_config = ConfigDict(extra="allow")
 
@@ -19,6 +35,10 @@ class UsageStats(BaseModel):
     cache_creation_input_tokens: int | None = None
     cache_read_input_tokens: int | None = None
     service_tier: str | None = None
+    cache_creation: CacheCreationDetail | None = None
+    # ``"standard"`` | ``"fast"``. Fast-mode pricing not yet in LiteLLM —
+    # captured here as a precursor; pricing branch deferred until rates land.
+    speed: str | None = None
 
 
 class ContentBlock(BaseModel):
@@ -121,12 +141,25 @@ def _normalize_message_content(raw: dict[str, Any]) -> None:
 
 
 class SpawnMeta(BaseModel):
-    """Schema for agent-<id>.meta.json."""
+    """Schema for agent-<id>.meta.json.
+
+    ``parent_agent_id`` is the load-bearing field for nested (depth-3+)
+    subagents: Claude Code writes it only when the spawner was itself an
+    agent, so its presence means "this subagent's Agent/Task tool_use lives
+    in ``agent-<parent_agent_id>.jsonl``, not in the main session file".
+    Absent for the ordinary main-loop → subagent case.
+
+    The sidecar also carries a ``spawnDepth``, but Claude Code emits it only
+    on some spawn paths, so it is deliberately not modelled — depth is
+    computed from the ``parent_agent_id`` chain instead
+    (``attribution.backfill_spawn_depths``).
+    """
 
     model_config = ConfigDict(extra="allow", populate_by_name=True)
 
     agent_type: str | None = Field(default=None, alias="agentType")
     description: str | None = None
+    parent_agent_id: str | None = Field(default=None, alias="parentAgentId")
 
 
 def load_meta_json(path: Path) -> SpawnMeta | None:

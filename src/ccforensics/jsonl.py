@@ -201,7 +201,16 @@ def annotate_cost(
     pricing_data: dict[str, dict[str, Any]],
 ) -> list[AnnotatedEntry]:
     """Annotate entries with cost. ``cost_usd=0.0`` for non-billable,
-    ``None`` + ``pricing_unresolved_model`` when pricing can't be resolved."""
+    ``None`` + ``pricing_unresolved_model`` when pricing can't be resolved.
+
+    Each message is priced **as of its own timestamp**, not as of now. For
+    models with a scheduled price change (currently Sonnet 5's launch
+    promotion) that is the difference between billing a message the rate it
+    was actually charged and retroactively re-billing it at whatever rate
+    happens to be current when the index is rebuilt. This only reaches the
+    hardcoded fallback table — LiteLLM publishes current rates only, so on
+    the live path history is still priced at today's rate.
+    """
     out: list[AnnotatedEntry] = []
     for e in entries:
         if e.type != "assistant" or e.message is None or e.message.usage is None:
@@ -211,17 +220,22 @@ def annotate_cost(
         if model is None:
             out.append(AnnotatedEntry(entry=e, cost_usd=None))
             continue
-        price = resolve_pricing(model, pricing_data)
+        price = resolve_pricing(model, pricing_data, at=e.timestamp)
         if price is None:
             out.append(AnnotatedEntry(entry=e, cost_usd=None, pricing_unresolved_model=model))
             continue
         usage = e.message.usage
+        detail = usage.cache_creation
+        cache_1h = detail.ephemeral_1h_input_tokens if detail else None
+        cache_5m = detail.ephemeral_5m_input_tokens if detail else None
         cost = compute_message_cost(
             price=price,
             input_tokens=usage.input_tokens,
             output_tokens=usage.output_tokens,
             cache_creation=usage.cache_creation_input_tokens,
             cache_read=usage.cache_read_input_tokens,
+            cache_creation_1h=cache_1h,
+            cache_creation_5m=cache_5m,
         )
         out.append(AnnotatedEntry(entry=e, cost_usd=cost))
     return out

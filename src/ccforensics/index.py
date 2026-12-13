@@ -10,12 +10,13 @@ from pathlib import Path
 from typing import Any
 
 from .attribution import (
+    backfill_spawn_depths,
     backfill_spawn_totals,
     find_invariant_violators,
     recompute_session_rollups,
 )
 from .jsonl import _dedup_preference, annotate_cost, dedup_key, parse_file
-from .models import TranscriptEntry, load_meta_json
+from .models import SpawnMeta, TranscriptEntry, load_meta_json
 from .paths import claude_home, claude_plugins_cache_dir, decode_project_dirname
 from .registry import populate_registry
 from .skills import build_resolver_from_paths, populate_from_session_files
@@ -26,6 +27,14 @@ logger = logging.getLogger("ccforensics.index")
 
 _AUTOCOMPACT_FILENAME = re.compile(r"^agent-acompact-([0-9a-f]+)\.jsonl$", re.IGNORECASE)
 _SUBAGENT_FILENAME = re.compile(r"^agent-([0-9a-f]+)\.jsonl$", re.IGNORECASE)
+_WORKFLOW_AGENT_RE = re.compile(
+    r"subagents/workflows/wf_[^/]+/agent-([0-9a-f]+)\.jsonl$", re.IGNORECASE
+)
+
+# Parent transcripts held in memory during a reconcile walk. Small enough to
+# stay bounded on a huge corpus, large enough that a session's main file plus
+# a few nested-spawn parents coexist.
+_PARENT_CACHE_MAX = 8
 
 _COMMAND_WRAPPER_RE = re.compile(
     r"<command-(name|message|args)>.*?</command-\1>",
@@ -64,7 +73,7 @@ def _is_pure_hook_injection(text: str) -> bool:
     return _HOOK_INJECTION_MARKER in text and len(text) > 500
 
 
-CURRENT_SCHEMA_VERSION = 4
+CURRENT_SCHEMA_VERSION = 8
 
 MIGRATIONS: list[list[str]] = [
     [
@@ -257,6 +266,72 @@ MIGRATIONS: list[list[str]] = [
         "CREATE INDEX idx_signals_session ON session_signals(session_id)",
         "UPDATE files SET mtime_ns = 0",
     ],
+    # v4 → v5: per-TTL cache-creation token split + speed capture.
+    # ``cache_creation_1h`` / ``cache_creation_5m`` populate from
+    # ``usage.cache_creation.ephemeral_*_input_tokens`` (emitted by Claude
+    # Code when ``ENABLE_PROMPT_CACHING_1H`` is active — default on Max
+    # since 2.1.108). 1h tokens price at 2.0x input vs 5m at 1.25x —
+    # collapsing them caused systematic under-counting on 1h-cache-heavy
+    # sessions. ``speed`` captures the ``usage.speed`` field (``standard``
+    # or ``fast``) as a precursor to fast-mode pricing. The legacy
+    # ``cache_creation`` column stays as the total for back-compat; new
+    # rows fill the split, old rows leave it NULL (cost recomputes from
+    # total at 5m rate to preserve prior semantics). Trailing UPDATE
+    # forces cold backfill so existing sessions re-price with the split.
+    [
+        "ALTER TABLE messages ADD COLUMN cache_creation_1h INTEGER",
+        "ALTER TABLE messages ADD COLUMN cache_creation_5m INTEGER",
+        "ALTER TABLE messages ADD COLUMN speed TEXT",
+        "UPDATE files SET mtime_ns = 0",
+    ],
+    # v5 → v6: dynamic-workflow attribution. Workflow-tool agents live at
+    # ``<enc>/<sess>/subagents/workflows/wf_<id>/agent-<hex>.jsonl`` — two
+    # levels below ``subagents/`` — so the pre-v6 ``_classify_file`` mislabeled
+    # them as ``main`` sessions named ``agent-<hex>`` (and ``journal``). Purge
+    # those phantom rows, drop the workflow files rows (CASCADE removes their
+    # messages), then cold-reconcile so the files re-classify into the new
+    # ``workflow:<name>`` bucket.
+    [
+        "DELETE FROM session_rollups WHERE session_id LIKE 'agent-%' OR session_id = 'journal'",
+        "DELETE FROM session_summaries WHERE session_id LIKE 'agent-%' OR session_id = 'journal'",
+        "DELETE FROM session_signals WHERE session_id LIKE 'agent-%' OR session_id = 'journal'",
+        "DELETE FROM skill_activations WHERE session_id LIKE 'agent-%' OR session_id = 'journal'",
+        "DELETE FROM messages WHERE session_id LIKE 'agent-%' OR session_id = 'journal'",
+        "DELETE FROM files WHERE path LIKE '%/subagents/workflows/%'",
+        "UPDATE files SET mtime_ns = 0",
+    ],
+    # v6 → v7: nested (depth-3+) subagent attribution. A subagent that spawns
+    # its own subagent writes the child *flat* into ``<sess>/subagents/``, so
+    # the path alone can't distinguish it from a main-loop spawn — only
+    # meta.json's ``parentAgentId`` can. Pre-v7, spawn discovery always scanned
+    # the main session file, so a nested child bound to whichever unrelated
+    # Agent/Task call happened to precede it (or to nothing at all). Record the
+    # real parent agent plus a computed depth, then cold-reconcile so existing
+    # transcripts re-resolve against the correct parent transcript.
+    [
+        "ALTER TABLE subagent_spawns ADD COLUMN parent_agent_id TEXT",
+        "ALTER TABLE subagent_spawns ADD COLUMN spawn_depth INTEGER",
+        "CREATE INDEX idx_spawns_parent_agent ON subagent_spawns(parent_agent_id)",
+        "UPDATE files SET mtime_ns = 0",
+    ],
+    # v7 → v8: track a subagent's ``agent-<hex>.meta.json`` sidecar's own
+    # ``(mtime_ns, size)`` so incremental reconcile notices when it changes
+    # independently of the paired ``.jsonl`` (e.g. ``parentAgentId`` is added
+    # or corrected after the transcript has already stabilized). Before this,
+    # ``_row_is_unchanged`` only ever looked at the ``.jsonl``'s own stat, so a
+    # sidecar-only edit was invisible to the walk forever — the file's
+    # (mtime_ns, size) never changes again, so it keeps getting skipped.
+    #
+    # No trailing ``UPDATE files SET mtime_ns = 0`` here: unlike prior
+    # migrations, this one doesn't need a corpus-wide cold reparse. Existing
+    # subagent rows get NULL in both new columns, which mismatches any real
+    # on-disk sidecar's stat — that mismatch alone is what makes the next
+    # walk re-run spawn discovery for exactly the subagent files that have a
+    # meta.json, without re-parsing every message in the corpus.
+    [
+        "ALTER TABLE files ADD COLUMN meta_mtime_ns INTEGER",
+        "ALTER TABLE files ADD COLUMN meta_size INTEGER",
+    ],
 ]
 
 
@@ -288,16 +363,26 @@ def _classify_file(path: Path) -> tuple[str, str | None, str]:
     - Main session:  ``<enc>/<sessionId>.jsonl``
     - Subagent:      ``<enc>/<sessionId>/subagents/agent-<hex>.jsonl``
     - Auto-compact:  ``<enc>/<sessionId>/subagents/agent-acompact-<hex>.jsonl``
+    - Workflow:      ``<enc>/<sessionId>/subagents/workflows/wf_<id>/agent-<hex>.jsonl``
 
     Auto-compact files are Claude Code's internal context-compaction
     artifacts (no meta.json, no parent Agent/Task call). They still carry
     billable cost but don't belong in ``subagent_spawns``; they get their
     own bucket at attribution time.
 
+    Dynamic-workflow agents nest two levels below ``subagents/``; they are
+    classified as ``subagent`` with the orchestrator session id (the dir
+    three levels up) so spawn discovery can link them to the parent
+    ``Workflow`` tool_use — see ``discover_spawn(is_workflow=True)``.
+
     Files under ``subagents/`` that match neither pattern are classified
     as ``subagent`` with ``agent_id=None`` and a warning is logged — never
     silently mislabeled as ``main``.
     """
+    wf = _WORKFLOW_AGENT_RE.search(path.as_posix())
+    if wf:
+        # parents: [0]=wf_<id>, [1]=workflows, [2]=subagents, [3]=<session>
+        return ("subagent", wf.group(1), path.parents[3].name)
     name = path.name
     if path.parent.name == "subagents":
         m = _AUTOCOMPACT_FILENAME.match(name)
@@ -316,19 +401,91 @@ def _classify_file(path: Path) -> tuple[str, str | None, str]:
 
 
 def _parent_session_path(subagent_path: Path) -> Path:
-    """``<enc>/<sess>/subagents/agent-<id>.jsonl`` → ``<enc>/<sess>.jsonl``."""
-    session_dir = subagent_path.parent.parent
+    """Subagent file → its orchestrator ``<enc>/<sess>.jsonl``.
+
+    Direct subagents nest one level (``<sess>/subagents/``); workflow agents
+    nest three (``<sess>/subagents/workflows/wf_<id>/``)."""
+    if _WORKFLOW_AGENT_RE.search(subagent_path.as_posix()):
+        session_dir = subagent_path.parents[3]
+    else:
+        session_dir = subagent_path.parent.parent
     return session_dir.parent / f"{session_dir.name}.jsonl"
+
+
+def _subagents_root(subagent_path: Path) -> Path | None:
+    """Nearest enclosing ``subagents/`` directory, or None if not under one."""
+    for parent in subagent_path.parents:
+        if parent.name == "subagents":
+            return parent
+    return None
+
+
+def _nested_parent_agent_path(subagent_path: Path, parent_agent_id: str) -> Path | None:
+    """Locate ``agent-<parent_agent_id>.jsonl`` under this session's
+    ``subagents/`` tree, or None if it isn't on disk.
+
+    Nested subagents are written *flat* into ``<sess>/subagents/`` regardless
+    of depth — only workflow agents get a subdirectory. So the parent is
+    usually a plain sibling, but a workflow agent that spawns a nested child
+    lives one tree over (``subagents/workflows/wf_<id>/``); the recursive
+    search covers that case.
+    """
+    root = _subagents_root(subagent_path)
+    if root is None:
+        return None
+    filename = f"agent-{parent_agent_id}.jsonl"
+    sibling = root / filename
+    if sibling.is_file():
+        return sibling
+    try:
+        return next((p for p in root.rglob(filename) if p.is_file()), None)
+    except OSError:
+        logger.warning("failed to search %s for nested parent %s", root, filename, exc_info=True)
+        return None
+
+
+def _spawn_parent_path(subagent_path: Path, meta: SpawnMeta | None) -> Path:
+    """The transcript that emitted this subagent's spawning tool_use.
+
+    For an ordinary main-loop spawn that's the session's main file. When
+    meta.json carries ``parentAgentId`` the spawner was itself a subagent
+    (depth 3+), so the Agent/Task call lives in *that* agent's transcript —
+    scanning the main file instead would silently bind the nested child to
+    whichever unrelated Agent call happened to precede it.
+
+    Falls back to the main session file (with a warning) when the named
+    parent transcript is missing, which at worst restores the old behaviour.
+    """
+    if meta is not None and meta.parent_agent_id:
+        nested = _nested_parent_agent_path(subagent_path, meta.parent_agent_id)
+        if nested is not None:
+            return nested
+        logger.warning(
+            "subagent %s names parentAgentId %s but no agent-%s.jsonl exists; "
+            "falling back to the main session file",
+            subagent_path,
+            meta.parent_agent_id,
+            meta.parent_agent_id,
+        )
+    return _parent_session_path(subagent_path)
 
 
 def _load_parent_entries_cached(
     parent_path: Path,
     cache: dict[Path, list[TranscriptEntry]],
 ) -> list[TranscriptEntry]:
-    """Size-1 cache keyed on ``parent_path``. Missing/unreadable → []."""
+    """Bounded cache keyed on ``parent_path``. Missing/unreadable → [].
+
+    Holds a handful of entries rather than one: with nested subagents the walk
+    alternates between the (large) main session file and parent *subagent*
+    files, and a size-1 cache would re-parse the main file on every switch.
+    Cleared wholesale when full — the working set is a single session's
+    parents, so a full clear is the right eviction shape.
+    """
     if parent_path in cache:
         return cache[parent_path]
-    cache.clear()
+    if len(cache) >= _PARENT_CACHE_MAX:
+        cache.clear()
     try:
         entries = list(parse_file(parent_path).entries)
     except FileNotFoundError:
@@ -354,14 +511,15 @@ def _reconcile_spawn(
     session_id: str,
     agent_id: str | None,
     parent_cache: dict[Path, list[TranscriptEntry]],
-) -> None:
-    """Write the subagent_spawns row. Caller must have run reconcile_file first."""
+) -> bool:
+    """Write the subagent_spawns row. Caller must have run reconcile_file first.
+
+    Returns True when this spawn is nested (its parent is another subagent),
+    which the walk uses to schedule a post-walk re-resolution pass.
+    """
     if agent_id is None:
         logger.warning("subagent %s has no agent_id; skipping spawn discovery", subagent_path)
-        return
-
-    parent_path = _parent_session_path(subagent_path)
-    parent_entries = _load_parent_entries_cached(parent_path, parent_cache)
+        return False
 
     try:
         child_entries = list(parse_file(subagent_path).entries)
@@ -371,10 +529,14 @@ def _reconcile_spawn(
             subagent_path,
             exc_info=True,
         )
-        return
+        return False
 
     meta_path = subagent_path.with_suffix(".meta.json")
     meta = load_meta_json(meta_path)
+
+    # meta.json decides which transcript to scan, so it must be read first.
+    parent_path = _spawn_parent_path(subagent_path, meta)
+    parent_entries = _load_parent_entries_cached(parent_path, parent_cache)
 
     spawn = discover_spawn(
         parent_session_id=session_id,
@@ -383,9 +545,10 @@ def _reconcile_spawn(
         child_entries=child_entries,
         parent_entries=parent_entries,
         meta=meta,
+        is_workflow=bool(_WORKFLOW_AGENT_RE.search(subagent_path.as_posix())),
     )
     if spawn is None:
-        return
+        return bool(meta and meta.parent_agent_id)
 
     # Parallel Agent tool_uses in one response share a dedup_key, so looking
     # up messages by uuid or tool_use_id would miss. Compute the key from
@@ -422,6 +585,9 @@ def _reconcile_spawn(
             session_id,
         )
 
+    # ``spawn_depth`` is intentionally left NULL here — it depends on the whole
+    # session's parent chain, so ``attribution.backfill_spawn_depths`` fills it
+    # after every file has been indexed.
     conn.execute(
         """INSERT OR REPLACE INTO subagent_spawns (
             spawn_id, parent_session_id, parent_message_dedup_key,
@@ -429,8 +595,9 @@ def _reconcile_spawn(
             subagent_type, description, model,
             ts_spawned, ts_returned,
             total_cost_usd, total_input, total_output,
-            total_cache_create, total_cache_read
-        ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            total_cache_create, total_cache_read,
+            parent_agent_id, spawn_depth
+        ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
         (
             str(subagent_path),
             spawn.parent_session_id,
@@ -447,8 +614,11 @@ def _reconcile_spawn(
             None,
             None,
             None,
+            spawn.parent_agent_id,
+            None,
         ),
     )
+    return spawn.parent_agent_id is not None
 
 
 def _reresolve_spawns_for_sessions(
@@ -487,6 +657,44 @@ def _row_is_unchanged(conn: sqlite3.Connection, path: Path, mtime_ns: int, size:
     return bool(row) and row[0] == mtime_ns and row[1] == size
 
 
+def _sidecar_meta_stat(subagent_path: Path) -> tuple[int, int] | None:
+    """``(mtime_ns, size)`` of a subagent's ``.meta.json`` sidecar, or None
+    when it doesn't exist (or isn't readable)."""
+    try:
+        stat = subagent_path.with_suffix(".meta.json").stat()
+    except OSError:
+        return None
+    return (stat.st_mtime_ns, stat.st_size)
+
+
+def _subagent_meta_unchanged(conn: sqlite3.Connection, subagent_path: Path) -> bool:
+    """True when this subagent's sidecar stat matches what's stored in
+    ``files``. Only meaningful once the ``.jsonl`` itself has a row — the
+    caller only consults this when the ``.jsonl`` was already unchanged."""
+    row = conn.execute(
+        "SELECT meta_mtime_ns, meta_size FROM files WHERE path=?", (str(subagent_path),)
+    ).fetchone()
+    if row is None:
+        return False
+    stored = (row[0], row[1])
+    current = _sidecar_meta_stat(subagent_path) or (None, None)
+    return stored == current
+
+
+def _update_subagent_meta_stat(conn: sqlite3.Connection, subagent_path: Path) -> None:
+    """Persist the sidecar's current stat without touching the rest of the
+    ``files`` row — used when only ``.meta.json`` changed."""
+    meta_stat = _sidecar_meta_stat(subagent_path)
+    conn.execute(
+        "UPDATE files SET meta_mtime_ns=?, meta_size=? WHERE path=?",
+        (
+            meta_stat[0] if meta_stat else None,
+            meta_stat[1] if meta_stat else None,
+            str(subagent_path),
+        ),
+    )
+
+
 def _purge_file_rows(conn: sqlite3.Connection, path: Path) -> None:
     s = str(path)
     conn.execute("DELETE FROM subagent_spawns WHERE child_file_path=?", (s,))
@@ -520,6 +728,9 @@ def _insert_message(
                     tool_use_id = block.id
                     tool_name = block.name
                 tool_uses_for_aux.append((ordinal, block.id, block.name, block.input))
+    cache_detail = usage.cache_creation if usage else None
+    cache_1h = cache_detail.ephemeral_1h_input_tokens if cache_detail else None
+    cache_5m = cache_detail.ephemeral_5m_input_tokens if cache_detail else None
     conn.execute(
         """INSERT OR REPLACE INTO messages (
             dedup_key, file_path, session_id, uuid, parent_uuid,
@@ -527,8 +738,8 @@ def _insert_message(
             tool_use_id, tool_name, agent_id, role, type, model, ts,
             is_sidechain, is_meta,
             input_tokens, output_tokens, cache_creation, cache_read, cost_usd,
-            service_tier
-        ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            service_tier, cache_creation_1h, cache_creation_5m, speed
+        ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
         (
             key,
             file_path,
@@ -552,6 +763,9 @@ def _insert_message(
             usage.cache_read_input_tokens if usage else None,
             cost_usd,
             usage.service_tier if usage else None,
+            cache_1h,
+            cache_5m,
+            usage.speed if usage else None,
         ),
     )
     for ordinal, tu_id, tu_name, tu_input in tool_uses_for_aux:
@@ -608,11 +822,12 @@ def reconcile_file(conn: sqlite3.Connection, path: Path, pricing_data: dict[str,
         if prev is None or _dedup_preference(a.entry) > _dedup_preference(prev[0]):
             seen[key] = (a.entry, a.cost_usd)
 
+    meta_stat = _sidecar_meta_stat(path) if kind == "subagent" else None
     conn.execute(
         """INSERT OR REPLACE INTO files
            (path, mtime_ns, size, session_id, kind, agent_id, schema_version,
-            parse_warnings, last_parsed_at)
-           VALUES (?,?,?,?,?,?,?,?,?)""",
+            parse_warnings, last_parsed_at, meta_mtime_ns, meta_size)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
         (
             str(path),
             mtime_ns,
@@ -623,6 +838,8 @@ def reconcile_file(conn: sqlite3.Connection, path: Path, pricing_data: dict[str,
             min(result.seen_versions, default=None),
             len(result.warnings),
             int(time.time()),
+            meta_stat[0] if meta_stat else None,
+            meta_stat[1] if meta_stat else None,
         ),
     )
 
@@ -810,21 +1027,44 @@ def reconcile_projects_dir(
     # subagent in these sessions needs spawn discovery re-run to restore the
     # linkage — including subagents whose own files didn't change.
     main_touched_sessions: set[str] = set()
+    # Sessions in which a nested (depth-3+) subagent was reconciled this pass.
+    # Nested children are siblings of their parent in ``subagents/``, so the
+    # sorted walk can reach a child before the parent's messages are indexed —
+    # its ``parent_message_dedup_key`` would come out NULL. A single post-walk
+    # re-resolution fixes any depth, because by then every file is indexed.
+    nested_touched_sessions: set[str] = set()
 
     # Sort by string form (not Path's part-by-part compare) so that
     # ``<enc>/<sess>.jsonl`` sorts before ``<enc>/<sess>/subagents/...``.
     # That ordering guarantees a subagent's spawn discovery sees its
     # parent main file already indexed.
     for path in sorted(projects_dir.rglob("*.jsonl"), key=str):
+        if path.name == "journal.jsonl":
+            # Workflow orchestration log — not a transcript, carries no billable
+            # usage. Skipping avoids a phantom 'journal' session.
+            continue
         stats.files_scanned += 1
         stat = path.stat()
-        if _row_is_unchanged(conn, path, stat.st_mtime_ns, stat.st_size):
-            stats.files_skipped_unchanged += 1
-            continue
         kind, agent_id, session_id = _classify_file(path)
-        reconcile_file(conn, path, pricing_data)
+        if _row_is_unchanged(conn, path, stat.st_mtime_ns, stat.st_size):
+            if kind != "subagent" or _subagent_meta_unchanged(conn, path):
+                stats.files_skipped_unchanged += 1
+                continue
+            # Only the .meta.json sidecar changed — the transcript's own
+            # messages are still current, so skip the full reparse and just
+            # persist the sidecar's new stat before spawn discovery re-runs
+            # below.
+            _update_subagent_meta_stat(conn, path)
+        else:
+            reconcile_file(conn, path, pricing_data)
+            # This path's previously cached parse (if any) is now stale
+            # relative to what was just written to `messages` — evict it so
+            # a later lookup (this walk or the post-walk re-resolve pass)
+            # re-parses instead of reusing the earlier snapshot.
+            parent_cache.pop(path, None)
         if kind == "subagent":
-            _reconcile_spawn(conn, path, session_id, agent_id, parent_cache)
+            if _reconcile_spawn(conn, path, session_id, agent_id, parent_cache):
+                nested_touched_sessions.add(session_id)
         elif kind == "main":
             main_touched_sessions.add(session_id)
         conn.commit()
@@ -832,8 +1072,22 @@ def reconcile_projects_dir(
         stats.files_changed += 1
         stats.sessions_recomputed.add(session_id)
 
-    if main_touched_sessions:
-        _reresolve_spawns_for_sessions(conn, main_touched_sessions, parent_cache)
+    # A re-ingested *subagent* file cascades its nested children's
+    # ``parent_message_dedup_key`` to NULL exactly as a main file does, and the
+    # child's own mtime hasn't changed — so any touched session that contains
+    # nesting needs the same re-resolution treatment, not just the ones whose
+    # main file moved.
+    nested_sessions = {
+        row[0]
+        for row in conn.execute(
+            "SELECT DISTINCT parent_session_id FROM subagent_spawns "
+            "WHERE parent_agent_id IS NOT NULL"
+        )
+    }
+    to_reresolve = main_touched_sessions | nested_touched_sessions
+    to_reresolve |= nested_sessions & stats.sessions_recomputed
+    if to_reresolve:
+        _reresolve_spawns_for_sessions(conn, to_reresolve, parent_cache)
         conn.commit()
 
     # Refresh the plugin + user-level registry once per reconcile pass.
@@ -906,6 +1160,14 @@ def _recompute_session_aggregates(
     except sqlite3.Error:
         logger.warning(
             "backfill_spawn_totals failed for session_id=%s; skipping",
+            sid,
+            exc_info=True,
+        )
+    try:
+        backfill_spawn_depths(conn, sid)
+    except sqlite3.Error:
+        logger.warning(
+            "backfill_spawn_depths failed for session_id=%s; skipping",
             sid,
             exc_info=True,
         )

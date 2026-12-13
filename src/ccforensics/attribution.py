@@ -13,6 +13,7 @@ class BucketKind(StrEnum):
     MAIN = "main"
     AUTO_COMPACT = "auto-compact"
     SUBAGENT = "subagent"
+    WORKFLOW = "workflow"
     UNATTRIBUTED = "unattributed"
 
 
@@ -20,6 +21,10 @@ _BUCKET_KIND_EXPR = f"""
     CASE
         WHEN f.kind = 'main'         THEN '{BucketKind.MAIN}'
         WHEN f.kind = 'auto-compact' THEN '{BucketKind.AUTO_COMPACT}'
+        WHEN f.kind = 'subagent'
+             AND s.parent_message_dedup_key IS NOT NULL
+             AND s.subagent_type LIKE 'workflow:%'
+            THEN '{BucketKind.WORKFLOW}'
         WHEN f.kind = 'subagent'
              AND s.parent_message_dedup_key IS NOT NULL
              AND s.subagent_type IS NOT NULL
@@ -32,6 +37,10 @@ _BUCKET_NAME_EXPR = f"""
     CASE
         WHEN f.kind = 'main'         THEN '{BucketKind.MAIN}'
         WHEN f.kind = 'auto-compact' THEN '{BucketKind.AUTO_COMPACT}'
+        WHEN f.kind = 'subagent'
+             AND s.parent_message_dedup_key IS NOT NULL
+             AND s.subagent_type LIKE 'workflow:%'
+            THEN s.subagent_type
         WHEN f.kind = 'subagent'
              AND s.parent_message_dedup_key IS NOT NULL
              AND s.subagent_type IS NOT NULL
@@ -109,6 +118,48 @@ def backfill_spawn_totals(conn: sqlite3.Connection, session_id: str) -> None:
         WHERE parent_session_id = ?
         """,
         (session_id,),
+    )
+
+
+#: Ceiling on the ``parent_agent_id`` chain walk. Real spawn trees are a few
+#: levels deep; this only exists so malformed metadata (a cycle, or an agent
+#: naming itself as its parent) can't spin the recursive CTE forever.
+MAX_SPAWN_DEPTH = 32
+
+
+def backfill_spawn_depths(conn: sqlite3.Connection, session_id: str) -> None:
+    """Populate ``subagent_spawns.spawn_depth`` from the parent-agent chain.
+
+    Depth counts transcripts, matching how a user reads the tree: the main
+    session is 1, a subagent it spawns is 2, a subagent spawned *by* that
+    subagent is 3, and so on. Computed here rather than read from meta.json's
+    ``spawnDepth`` because Claude Code only emits that field on some spawn
+    paths, whereas the ``parentAgentId`` chain is always present for nesting.
+
+    Rows whose ``parent_agent_id`` names an agent with no spawn row of its own
+    (parent transcript missing) are left NULL rather than guessed at.
+    """
+    conn.execute(
+        """
+        WITH RECURSIVE chain(spawn_id, agent_id, depth) AS (
+            SELECT spawn_id, child_agent_id, 2
+              FROM subagent_spawns
+             WHERE parent_session_id = ?1
+               AND parent_agent_id IS NULL
+            UNION ALL
+            SELECT s.spawn_id, s.child_agent_id, c.depth + 1
+              FROM subagent_spawns s
+              JOIN chain c ON s.parent_agent_id = c.agent_id
+             WHERE s.parent_session_id = ?1
+               AND c.depth < ?2
+        )
+        UPDATE subagent_spawns
+           SET spawn_depth = (
+                SELECT MIN(c.depth) FROM chain c WHERE c.spawn_id = subagent_spawns.spawn_id
+           )
+         WHERE parent_session_id = ?1
+        """,
+        (session_id, MAX_SPAWN_DEPTH),
     )
 
 
