@@ -4,17 +4,8 @@ from __future__ import annotations
 
 import logging
 import sqlite3
-from enum import StrEnum
 
 logger = logging.getLogger("ccforensics.attribution")
-
-
-class BucketKind(StrEnum):
-    MAIN = "main"
-    AUTO_COMPACT = "auto-compact"
-    SUBAGENT = "subagent"
-    WORKFLOW = "workflow"
-    UNATTRIBUTED = "unattributed"
 
 
 _MESSAGE_BUCKETS_VIEW = """
