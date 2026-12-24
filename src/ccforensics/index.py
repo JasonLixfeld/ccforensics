@@ -193,6 +193,7 @@ MIGRATIONS: list[list[str]] = [
             cache_read     INTEGER NOT NULL,
             PRIMARY KEY (session_id, bucket_kind, bucket_name)
         )""",
+        "PRAGMA user_version = 1",
     ],
     # v1 → v2: rebuild ``subagent_spawns`` so its FK to ``messages.dedup_key``
     # is ``ON DELETE SET NULL`` instead of the default NO ACTION. Existing
@@ -222,6 +223,7 @@ MIGRATIONS: list[list[str]] = [
         "DROP TABLE _subagent_spawns_v1",
         "CREATE INDEX idx_spawns_session ON subagent_spawns(parent_session_id)",
         "CREATE INDEX idx_spawns_type ON subagent_spawns(subagent_type)",
+        "PRAGMA user_version = 2",
     ],
     # v2 → v3: add messages.service_tier column and new message_tool_uses
     # table (one row per tool_use block on an assistant message — the writer
@@ -241,6 +243,7 @@ MIGRATIONS: list[list[str]] = [
         "CREATE INDEX idx_mtu_tool_name ON message_tool_uses(tool_name)",
         "CREATE INDEX idx_mtu_mcp_server ON message_tool_uses(mcp_server) WHERE mcp_server IS NOT NULL",
         "UPDATE files SET mtime_ns = 0",
+        "PRAGMA user_version = 3",
     ],
     # v3 → v4: thrash detection metadata. Adds three columns to
     # session_rollups (score, score_version, escalation_event JSON) plus a
@@ -265,6 +268,7 @@ MIGRATIONS: list[list[str]] = [
         )""",
         "CREATE INDEX idx_signals_session ON session_signals(session_id)",
         "UPDATE files SET mtime_ns = 0",
+        "PRAGMA user_version = 4",
     ],
     # v4 → v5: per-TTL cache-creation token split + speed capture.
     # ``cache_creation_1h`` / ``cache_creation_5m`` populate from
@@ -283,6 +287,7 @@ MIGRATIONS: list[list[str]] = [
         "ALTER TABLE messages ADD COLUMN cache_creation_5m INTEGER",
         "ALTER TABLE messages ADD COLUMN speed TEXT",
         "UPDATE files SET mtime_ns = 0",
+        "PRAGMA user_version = 5",
     ],
     # v5 → v6: dynamic-workflow attribution. Workflow-tool agents live at
     # ``<enc>/<sess>/subagents/workflows/wf_<id>/agent-<hex>.jsonl`` — two
@@ -299,6 +304,7 @@ MIGRATIONS: list[list[str]] = [
         "DELETE FROM messages WHERE session_id LIKE 'agent-%' OR session_id = 'journal'",
         "DELETE FROM files WHERE path LIKE '%/subagents/workflows/%'",
         "UPDATE files SET mtime_ns = 0",
+        "PRAGMA user_version = 6",
     ],
     # v6 → v7: nested (depth-3+) subagent attribution. A subagent that spawns
     # its own subagent writes the child *flat* into ``<sess>/subagents/``, so
@@ -313,6 +319,7 @@ MIGRATIONS: list[list[str]] = [
         "ALTER TABLE subagent_spawns ADD COLUMN spawn_depth INTEGER",
         "CREATE INDEX idx_spawns_parent_agent ON subagent_spawns(parent_agent_id)",
         "UPDATE files SET mtime_ns = 0",
+        "PRAGMA user_version = 7",
     ],
     # v7 → v8: track a subagent's ``agent-<hex>.meta.json`` sidecar's own
     # ``(mtime_ns, size)`` so incremental reconcile notices when it changes
@@ -331,6 +338,7 @@ MIGRATIONS: list[list[str]] = [
     [
         "ALTER TABLE files ADD COLUMN meta_mtime_ns INTEGER",
         "ALTER TABLE files ADD COLUMN meta_size INTEGER",
+        "PRAGMA user_version = 8",
     ],
 ]
 
@@ -353,7 +361,6 @@ def ensure_schema(conn: sqlite3.Connection) -> None:
     for target in range(current, CURRENT_SCHEMA_VERSION):
         for ddl in MIGRATIONS[target]:
             conn.execute(ddl)
-        conn.execute(f"PRAGMA user_version = {target + 1}")
     conn.commit()
 
 
@@ -1315,8 +1322,8 @@ class IndexStats:
 
 
 def collect_stats(conn: sqlite3.Connection, db_path: Path) -> IndexStats:
-    def count(table: str) -> int:
-        row = conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()
+    def count(query: str) -> int:
+        row = conn.execute(query).fetchone()
         return int(row[0])
 
     def distinct_sessions() -> int:
@@ -1329,11 +1336,11 @@ def collect_stats(conn: sqlite3.Connection, db_path: Path) -> IndexStats:
     size = db_path.stat().st_size if db_path.exists() else 0
 
     return IndexStats(
-        files=count("files"),
-        messages=count("messages"),
+        files=count("SELECT COUNT(*) FROM files"),
+        messages=count("SELECT COUNT(*) FROM messages"),
         sessions=distinct_sessions(),
-        subagent_spawns=count("subagent_spawns"),
-        skill_activations=count("skill_activations"),
+        subagent_spawns=count("SELECT COUNT(*) FROM subagent_spawns"),
+        skill_activations=count("SELECT COUNT(*) FROM skill_activations"),
         db_size_bytes=size,
         last_refresh=last_refresh,
     )
