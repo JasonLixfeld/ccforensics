@@ -196,8 +196,14 @@ def test_query_tool_costs_top_clamps(tmp_path: Path, pricing_data: dict) -> None
     [("invocations", "invocations", False), ("shared_exposure", "shared_exposure_usd", True)],
 )
 def test_query_tool_costs_sorts_by_column(
-    tmp_path: Path, pricing_data: dict, sort: SortKey, column: str, detail: bool
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    pricing_data: dict,
+    sort: SortKey,
+    column: str,
+    detail: bool,
 ) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
     conn, session_ids = _build_corpus(tmp_path, pricing_data)
     rows = query_tool_costs(conn, session_ids=session_ids, detail=detail, top=50, sort=sort)
     values = [getattr(r, column) for r in rows]
@@ -205,8 +211,9 @@ def test_query_tool_costs_sorts_by_column(
 
 
 def test_query_tool_costs_keeps_to_session_scope(
-    tmp_path: Path, pricing_data: dict[str, Any]
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pricing_data: dict[str, Any]
 ) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
     conn, session_ids = _build_corpus(tmp_path, pricing_data)
     conn.execute("UPDATE messages SET session_id='other' WHERE dedup_key='req:m2:r2'")
     rows = query_tool_costs(conn, session_ids=["other"], detail=False, top=50, sort="invocations")

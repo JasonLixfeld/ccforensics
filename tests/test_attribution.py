@@ -17,6 +17,7 @@ from ccforensics.index import (
     open_connection,
     reconcile_projects_dir,
 )
+from ccforensics.report.session import build_session_report
 
 FIXTURES = Path(__file__).parent / "fixtures"
 
@@ -229,10 +230,14 @@ def test_autocompact_own_bucket(tmp_path: Path, pricing_data: dict) -> None:
 
 @pytest.mark.parametrize("subagent_type", [None, "Explore", "workflow:nightly"])
 def test_unresolved_spawn_goes_to_unattributed(
-    tmp_path: Path, pricing_data: dict, subagent_type: str | None
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    pricing_data: dict,
+    subagent_type: str | None,
 ) -> None:
     """Subagent with no parent Agent/Task call before ts_spawned →
     unattributed bucket (spec §4.2)."""
+    monkeypatch.setenv("HOME", str(tmp_path))
     proj = tmp_path / "projects"
     enc = proj / "-home-test"
     sid = "sess-u"
@@ -266,21 +271,16 @@ def test_unresolved_spawn_goes_to_unattributed(
             ),
         ],
     )
+    if subagent_type:
+        (sub_dir / "agent-abc.meta.json").write_text(json.dumps({"agentType": subagent_type}))
 
     db = tmp_path / "index.sqlite"
     conn = open_connection(db)
     ensure_schema(conn)
     reconcile_projects_dir(conn, proj, pricing_data)
 
-    typed = conn.execute("UPDATE subagent_spawns SET subagent_type=?", (subagent_type,))
-    assert typed.rowcount == 1
-    recompute_session_rollups(conn, sid)
-
-    buckets = conn.execute(
-        "SELECT bucket_kind, bucket_name FROM session_rollups WHERE session_id=?",
-        (sid,),
-    ).fetchall()
-    assert ("unattributed", "unattributed") in buckets
+    buckets = {(b.bucket_kind, b.bucket_name) for b in build_session_report(conn, sid).buckets}
+    assert buckets == {("main", "main"), ("unattributed", "unattributed")}
 
 
 # ---------- invariant ----------

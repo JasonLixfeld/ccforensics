@@ -245,7 +245,7 @@ def query_aggregate(
                 cache_create=int(totals[3]),
                 cache_read=int(totals[4]),
             )
-            for key, totals in sorted(buckets.items(), key=lambda kv: -float(kv[1][0]))
+            for key, totals in sorted(buckets.items(), key=lambda kv: (-float(kv[1][0]), kv[0]))
         ]
     else:
         raise ValueError(f"unknown group_by value: {group_by!r}")

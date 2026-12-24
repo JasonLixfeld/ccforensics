@@ -165,8 +165,14 @@ def test_aggregate_group_by_project(tmp_path: Path, pricing_data: dict) -> None:
     ids=["project", "until", "since"],
 )
 def test_aggregate_report_keeps_to_scope(
-    tmp_path: Path, pricing_data: dict, scope: dict[str, Any], kept: int, group_by: GroupBy
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    pricing_data: dict,
+    scope: dict[str, Any],
+    kept: int,
+    group_by: GroupBy,
 ) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
     proj = tmp_path / "projects"
     for n, cwd, ts in [
         (1, "/home/proj-a", "2026-03-01T10:00:00Z"),
@@ -213,36 +219,41 @@ def test_aggregate_group_by_plugin_classifies(tmp_path: Path, pricing_data: dict
 
 
 @pytest.mark.parametrize(
-    ("since", "expected"),
-    [
-        (None, ["main", "auto-compact"]),
-        (datetime(1970, 1, 1, tzinfo=UTC), ["auto-compact", "main"]),
-    ],
-    ids=["unfiltered-by-session-id", "filtered-by-insertion"],
+    ("since", "total"),
+    [(None, 0.1 + 0.2 + 0.3), (datetime(1970, 1, 1, tzinfo=UTC), 0.3 + 0.2 + 0.1)],
+    ids=["unfiltered-sums-by-session-id", "filtered-sums-by-insertion"],
 )
 def test_aggregate_group_by_plugin_orders_cost_ties(
-    tmp_path: Path, since: datetime | None, expected: list[str]
+    tmp_path: Path, since: datetime | None, total: float
 ) -> None:
     conn = open_connection(tmp_path / "idx.sqlite")
     ensure_schema(conn)
-    for sid, bucket in [("b", "auto-compact"), ("a", "main")]:
+    for sid, tied, tied_cost, cost in [
+        ("c", "main", 0.5, 0.3),
+        ("b", "auto-compact", 1.0, 0.2),
+        ("a", "main", 0.5, 0.1),
+    ]:
         conn.execute(
             "INSERT INTO session_summaries"
             " (session_id, started_at, last_active_at, duration_s, turn_count)"
             " VALUES (?, 1, 1, 0, 1)",
             (sid,),
         )
-        conn.execute(
+        conn.executemany(
             "INSERT INTO session_rollups"
             " (session_id, bucket_kind, bucket_name, cost_usd, input_tokens,"
             " output_tokens, cache_create, cache_read)"
-            " VALUES (?, ?, ?, 1.0, 0, 0, 0, 0)",
-            (sid, bucket, bucket),
+            " VALUES (?, ?, ?, ?, 0, 0, 0, 0)",
+            [(sid, tied, tied, tied_cost), (sid, "unattributed", "unattributed", cost)],
         )
 
     rows = query_aggregate(conn, since=since, group_by="plugin")
 
-    assert [r.group_key for r in rows] == expected
+    assert [(r.group_key, r.total_cost_usd) for r in rows] == [
+        ("auto-compact", 1.0),
+        ("main", 1.0),
+        ("unattributed", total),
+    ]
 
 
 def test_aggregate_group_by_day_uses_last_active(tmp_path: Path, pricing_data: dict) -> None:
@@ -266,8 +277,9 @@ def test_aggregate_group_by_day_uses_last_active(tmp_path: Path, pricing_data: d
 
 
 def test_aggregate_group_by_model_orders_by_cost_then_name(
-    tmp_path: Path, pricing_data: dict
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pricing_data: dict
 ) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
     proj = tmp_path / "projects"
     _make_session(proj, "s-1", model="b-unpriced")
     _make_session(proj, "s-2", model="a-unpriced")
@@ -519,8 +531,13 @@ def test_plugins_reports_main_and_subagent(tmp_path: Path, pricing_data: dict) -
     ids=["until", "since"],
 )
 def test_plugins_since_until_filters(
-    tmp_path: Path, pricing_data: dict, scope: dict[str, Any], skills: int
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    pricing_data: dict,
+    scope: dict[str, Any],
+    skills: int,
 ) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
     proj = tmp_path / "projects"
     _make_session(proj, "old", ts="2026-03-01T10:00:00Z", subagent_type="kit:agent")
     _make_session(proj, "new", ts="2026-04-22T10:00:00Z", subagent_type="kit:agent")
@@ -911,8 +928,9 @@ def test_aggregate_report_includes_cache_totals(tmp_path: Path, pricing_data: di
 
 
 def test_aggregate_report_cache_totals_exclude_placeholder_model(
-    tmp_path: Path, pricing_data: dict[str, Any]
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pricing_data: dict[str, Any]
 ) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
     proj = tmp_path / "projects"
     sid = "sess-placeholder"
     ts = "2026-04-22T10:00:00Z"
