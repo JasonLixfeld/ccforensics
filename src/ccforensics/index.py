@@ -227,8 +227,8 @@ MIGRATIONS: list[list[str]] = [
     ],
     # v2 → v3: add messages.service_tier column and new message_tool_uses
     # table (one row per tool_use block on an assistant message — the writer
-    # currently stores only the first). Trailing UPDATE forces cold backfill
-    # on next reconcile so existing data populates.
+    # currently stores only the first). ``UPDATE files SET mtime_ns = 0``
+    # forces cold backfill on next reconcile so existing data populates.
     [
         "ALTER TABLE messages ADD COLUMN service_tier TEXT",
         """CREATE TABLE message_tool_uses (
@@ -251,9 +251,9 @@ MIGRATIONS: list[list[str]] = [
     # holds per-signal counts + evidence JSON. ``thrash_score_version``
     # tracks the SIGNAL_VERSION constant in ``thrash.py`` so threshold or
     # weight changes invalidate prior scores. None of these participate
-    # in the bucket-attribution invariant; they are pure metadata. The
-    # trailing UPDATE forces cold backfill so existing sessions get
-    # signals populated on the next reconcile.
+    # in the bucket-attribution invariant; they are pure metadata.
+    # ``UPDATE files SET mtime_ns = 0`` forces cold backfill so existing
+    # sessions get signals populated on the next reconcile.
     [
         "ALTER TABLE session_rollups ADD COLUMN thrash_score REAL",
         "ALTER TABLE session_rollups ADD COLUMN thrash_score_version INTEGER",
@@ -280,8 +280,9 @@ MIGRATIONS: list[list[str]] = [
     # or ``fast``) as a precursor to fast-mode pricing. The legacy
     # ``cache_creation`` column stays as the total for back-compat; new
     # rows fill the split, old rows leave it NULL (cost recomputes from
-    # total at 5m rate to preserve prior semantics). Trailing UPDATE
-    # forces cold backfill so existing sessions re-price with the split.
+    # total at 5m rate to preserve prior semantics).
+    # ``UPDATE files SET mtime_ns = 0`` forces cold backfill so existing
+    # sessions re-price with the split.
     [
         "ALTER TABLE messages ADD COLUMN cache_creation_1h INTEGER",
         "ALTER TABLE messages ADD COLUMN cache_creation_5m INTEGER",
@@ -329,7 +330,7 @@ MIGRATIONS: list[list[str]] = [
     # sidecar-only edit was invisible to the walk forever — the file's
     # (mtime_ns, size) never changes again, so it keeps getting skipped.
     #
-    # No trailing ``UPDATE files SET mtime_ns = 0`` here: unlike prior
+    # No ``UPDATE files SET mtime_ns = 0`` here: unlike prior
     # migrations, this one doesn't need a corpus-wide cold reparse. Existing
     # subagent rows get NULL in both new columns, which mismatches any real
     # on-disk sidecar's stat — that mismatch alone is what makes the next

@@ -15,7 +15,7 @@ from ..registry import (
     load_plugin_names,
     load_user_level_agent_names,
 )
-from ._format import format_cost
+from ._format import dashed_model_pattern, format_cost
 
 
 @dataclass
@@ -62,21 +62,12 @@ def query_plugins(
     params: dict[str, object] = {
         "since": int(since.timestamp()) if since else None,
         "until": int(until.timestamp()) if until else None,
-        # Normalize ``.`` → ``-`` so ``opus-4.7`` matches the on-disk
-        # ``claude-opus-4-7`` model string. ``opus`` / ``haiku`` are
-        # unaffected since they have no dot to substitute.
-        "model": f"%{model.lower().replace('.', '-')}%" if model else None,
+        "model": dashed_model_pattern(model) if model else None,
     }
 
     plugins_known = load_plugin_names(conn)
     user_agents = load_user_level_agent_names(conn)
 
-    # One pass over messages → bucket → plugin source. The buckets come from
-    # the view that feeds ``session_rollups`` so the dollars on this report tie
-    # out to the per-session rollup ledger. NULL models (infrastructure rows:
-    # queue-operation, progress, system) and Claude Code's ``<...>``
-    # placeholders are excluded so the top-model ranking reflects real LLM
-    # calls only.
     ensure_message_buckets_view(conn)
     cost_sql = """
         SELECT m.bucket_kind,

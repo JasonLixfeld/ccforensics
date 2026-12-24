@@ -55,7 +55,6 @@ LEFT JOIN subagent_spawns s ON f.path = s.child_file_path
 
 
 def ensure_message_buckets_view(conn: sqlite3.Connection) -> None:
-    """Expose each message with its bucket as the temp view ``message_buckets``."""
     conn.execute(_MESSAGE_BUCKETS_VIEW)
 
 

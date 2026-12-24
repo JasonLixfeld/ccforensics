@@ -18,7 +18,12 @@ from ..registry import (
     load_user_level_agent_names,
 )
 from ._cache import CacheRow, cache_metrics
-from ._format import format_cost, render_cache_line, render_service_tier_line
+from ._format import (
+    dashed_model_pattern,
+    format_cost,
+    render_cache_line,
+    render_service_tier_line,
+)
 
 GroupBy = Literal["none", "project", "day", "week", "month", "plugin", "model"]
 
@@ -49,10 +54,7 @@ def _filter_params(
         "since": int(since.timestamp()) if since else None,
         "until": int(until.timestamp()) if until else None,
         "project": f"%{project.lower()}%" if project else None,
-        # Normalize ``.`` → ``-`` so ``opus-4.7`` matches the on-disk
-        # ``claude-opus-4-7`` model string. ``opus`` / ``haiku`` are
-        # unaffected since they have no dot to substitute.
-        "model": f"%{model.lower().replace('.', '-')}%" if model else None,
+        "model": dashed_model_pattern(model) if model else None,
     }
 
 
@@ -71,8 +73,7 @@ def _query_messages_aggregate(
     or a ``--model`` filter on any non-plugin group-by. ``session_rollups`` has
     no model dimension, so the path through ``messages`` is authoritative.
     NULL ``model`` (infrastructure rows: queue-operation, progress, etc.) is
-    excluded; those have $0 cost anyway. So are ``<...>`` placeholders (Claude
-    Code writes e.g. ``<synthetic>`` on non-LLM-call assistant stubs).
+    excluded; those have $0 cost anyway.
     """
     params = _filter_params(since, until, project, model)
     sql = """
@@ -217,7 +218,6 @@ def query_aggregate(
              WHERE (:since IS NULL OR ss.last_active_at >= :since)
                AND (:until IS NULL OR ss.last_active_at <= :until)
                AND (:project IS NULL OR LOWER(IFNULL(ss.project_path,'')) LIKE :project)
-             -- Row order decides cost ties and the last float digit of each sum.
              ORDER BY CASE WHEN COALESCE(:since, :until, :project) IS NULL
                            THEN ss.session_id END, ss.rowid, r.bucket_kind, r.bucket_name
         """
@@ -295,8 +295,7 @@ def _aggregate_cache_metrics(
     date / project filters and re-applies the ``--model`` filter when set,
     so the metrics line up with whichever rows the table already shows.
     Excludes ``model IS NULL`` (infrastructure rows) and Claude Code's
-    ``<...>`` placeholders for the same reasons as the per-message
-    aggregation in ``_query_messages_aggregate``.
+    ``<...>`` placeholders because neither names a real model.
     """
     params = _filter_params(since, until, project, model)
     sql = """

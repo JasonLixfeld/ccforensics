@@ -193,6 +193,39 @@ def test_aggregate_group_by_plugin_classifies(tmp_path: Path, pricing_data: dict
     assert "main" in keys
 
 
+@pytest.mark.parametrize(
+    ("since", "expected"),
+    [
+        (None, ["main", "auto-compact"]),
+        (datetime(1970, 1, 1, tzinfo=UTC), ["auto-compact", "main"]),
+    ],
+    ids=["unfiltered-by-session-id", "filtered-by-insertion"],
+)
+def test_aggregate_group_by_plugin_orders_cost_ties(
+    tmp_path: Path, since: datetime | None, expected: list[str]
+) -> None:
+    conn = open_connection(tmp_path / "idx.sqlite")
+    ensure_schema(conn)
+    for sid, bucket in [("b", "auto-compact"), ("a", "main")]:
+        conn.execute(
+            "INSERT INTO session_summaries"
+            " (session_id, started_at, last_active_at, duration_s, turn_count)"
+            " VALUES (?, 1, 1, 0, 1)",
+            (sid,),
+        )
+        conn.execute(
+            "INSERT INTO session_rollups"
+            " (session_id, bucket_kind, bucket_name, cost_usd, input_tokens,"
+            " output_tokens, cache_create, cache_read)"
+            " VALUES (?, ?, ?, 1.0, 0, 0, 0, 0)",
+            (sid, bucket, bucket),
+        )
+
+    rows = query_aggregate(conn, since=since, group_by="plugin")
+
+    assert [r.group_key for r in rows] == expected
+
+
 def test_aggregate_group_by_day_uses_last_active(tmp_path: Path, pricing_data: dict) -> None:
     proj = tmp_path / "projects"
     _make_session(proj, "a", ts="2026-04-22T10:00:00Z")
