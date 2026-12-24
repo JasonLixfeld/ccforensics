@@ -82,7 +82,6 @@ def _assistant(
 def _build_corpus(
     tmp_path: Path, pricing_data: dict, *, extra_reads: int = 0
 ) -> tuple[Any, list[str]]:
-    """3 single-tool turns + 1 multi-tool turn. Returns (conn, [session_ids])."""
     proj = tmp_path / "projects"
     enc = proj / "-home-test"
     sid = "sess-tools"

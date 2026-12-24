@@ -526,7 +526,7 @@ def test_plugins_reports_main_and_subagent(
     reconcile_projects_dir(conn, proj, pricing_data)
 
     rows = query_plugins(conn)
-    assert [r.plugin for r in rows] == ["main", "builtin", "unknown"]  # 'Explore' is a builtin
+    assert [r.plugin for r in rows] == ["main", "builtin", "unknown"]
     assert rows[1].total_cost_usd == rows[2].total_cost_usd
     assert rows[1].most_used_agent_type == "Explore"
 
