@@ -10,7 +10,7 @@ from typing import Any
 import pytest
 
 from ccforensics.index import ensure_schema, open_connection, reconcile_projects_dir
-from ccforensics.report.tools import query_tool_costs
+from ccforensics.report.tools import SortKey, query_tool_costs
 
 FIXTURES = Path(__file__).parent / "fixtures"
 
@@ -191,8 +191,25 @@ def test_query_tool_costs_top_clamps(tmp_path: Path, pricing_data: dict) -> None
     assert len(rows) <= 2
 
 
-def test_query_tool_costs_sort_by_invocations(tmp_path: Path, pricing_data: dict) -> None:
+@pytest.mark.parametrize(
+    ("sort", "column", "detail"),
+    [("invocations", "invocations", False), ("shared_exposure", "shared_exposure_usd", True)],
+)
+def test_query_tool_costs_sorts_by_column(
+    tmp_path: Path, pricing_data: dict, sort: SortKey, column: str, detail: bool
+) -> None:
     conn, session_ids = _build_corpus(tmp_path, pricing_data)
+    rows = query_tool_costs(conn, session_ids=session_ids, detail=detail, top=50, sort=sort)
+    values = [getattr(r, column) for r in rows]
+    assert values == sorted(values, reverse=True)
+
+
+def test_query_tool_costs_keeps_to_session_scope(
+    tmp_path: Path, pricing_data: dict[str, Any]
+) -> None:
+    conn, session_ids = _build_corpus(tmp_path, pricing_data)
+    conn.execute("UPDATE messages SET session_id='other' WHERE dedup_key='req:m2:r2'")
+    rows = query_tool_costs(conn, session_ids=["other"], detail=False, top=50, sort="invocations")
+    assert [r.group_key for r in rows] == ["Read"]
     rows = query_tool_costs(conn, session_ids=session_ids, detail=False, top=50, sort="invocations")
-    invocations = [r.invocations for r in rows]
-    assert invocations == sorted(invocations, reverse=True)
+    assert {r.group_key for r in rows} == {"Edit", "stratplaybook"}

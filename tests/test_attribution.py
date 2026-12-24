@@ -227,7 +227,10 @@ def test_autocompact_own_bucket(tmp_path: Path, pricing_data: dict) -> None:
     assert "auto-compact" in buckets
 
 
-def test_unresolved_spawn_goes_to_unattributed(tmp_path: Path, pricing_data: dict) -> None:
+@pytest.mark.parametrize("subagent_type", [None, "Explore", "workflow:nightly"])
+def test_unresolved_spawn_goes_to_unattributed(
+    tmp_path: Path, pricing_data: dict, subagent_type: str | None
+) -> None:
     """Subagent with no parent Agent/Task call before ts_spawned →
     unattributed bucket (spec §4.2)."""
     proj = tmp_path / "projects"
@@ -269,14 +272,15 @@ def test_unresolved_spawn_goes_to_unattributed(tmp_path: Path, pricing_data: dic
     ensure_schema(conn)
     reconcile_projects_dir(conn, proj, pricing_data)
 
-    buckets = {
-        row[0]
-        for row in conn.execute(
-            "SELECT DISTINCT bucket_kind FROM session_rollups WHERE session_id=?",
-            (sid,),
-        ).fetchall()
-    }
-    assert "unattributed" in buckets
+    typed = conn.execute("UPDATE subagent_spawns SET subagent_type=?", (subagent_type,))
+    assert typed.rowcount == 1
+    recompute_session_rollups(conn, sid)
+
+    buckets = conn.execute(
+        "SELECT bucket_kind, bucket_name FROM session_rollups WHERE session_id=?",
+        (sid,),
+    ).fetchall()
+    assert ("unattributed", "unattributed") in buckets
 
 
 # ---------- invariant ----------
