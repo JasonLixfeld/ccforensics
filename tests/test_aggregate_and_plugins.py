@@ -874,6 +874,42 @@ def test_aggregate_report_includes_cache_totals(tmp_path: Path, pricing_data: di
     assert report.rows[0].group_key == "(all)"
 
 
+def test_aggregate_report_cache_totals_exclude_placeholder_model(
+    tmp_path: Path, pricing_data: dict[str, Any]
+) -> None:
+    proj = tmp_path / "projects"
+    sid = "sess-placeholder"
+    ts = "2026-04-22T10:00:00Z"
+    _write_jsonl(
+        proj / "-home-test" / f"{sid}.jsonl",
+        [
+            _user_entry("u1", sid, ts),
+            _assistant_with_cache_tier(
+                "u2", sid, ts, msg_id="m1", req_id="r1", cache_creation=20, cache_read=80
+            ),
+            _assistant_with_cache_tier(
+                "u3",
+                sid,
+                ts,
+                msg_id="m2",
+                req_id="r2",
+                model="<synthetic>",
+                cache_creation=1000,
+                cache_read=4000,
+            ),
+        ],
+    )
+    conn = open_connection(tmp_path / "i.sqlite")
+    ensure_schema(conn)
+    reconcile_projects_dir(conn, proj, pricing_data)
+
+    report = query_aggregate_report(conn, pricing_data=pricing_data)
+
+    assert report.cache_creation_tokens == 20
+    assert report.cache_read_tokens == 80
+    assert report.cache_excluded_unknown_models == 0
+
+
 def test_aggregate_report_service_tier_breakdown(tmp_path: Path, pricing_data: dict) -> None:
     """Mixed standard + priority assistant rows surface in the breakdown
     dict; user-role rows are excluded (no service_tier on user messages)."""

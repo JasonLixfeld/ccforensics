@@ -63,7 +63,7 @@ The bucket decision is made in one place, the temp view `message_buckets`, by SQ
 
 ### Schema (current: v8)
 
-Migrations live in `index.py::MIGRATIONS` and are gated by `PRAGMA user_version`. Each migration ends with its own literal `PRAGMA user_version = N`, because `ensure_schema` only runs the statements and does not set the version itself. A migration that needs every transcript read again includes `UPDATE files SET mtime_ns = 0`. `CURRENT_SCHEMA_VERSION` in the same file pins the active target.
+Migrations live in `index.py::MIGRATIONS` and are gated by `PRAGMA user_version`. Each migration ends with its own literal `PRAGMA user_version = N`, because `ensure_schema` only runs the statements and does not set the version itself. A migration that needs every transcript read again includes `_FORCE_COLD_RECONCILE`, which is `UPDATE files SET mtime_ns = 0`. `CURRENT_SCHEMA_VERSION` in the same file pins the active target.
 
 **v8 (2026-07-30)** — track the subagent `.meta.json` sidecar's own stat:
 
@@ -92,7 +92,7 @@ Migrations live in `index.py::MIGRATIONS` and are gated by `PRAGMA user_version`
 - 1h tokens price at the 2.0× input rate (`ModelPrice.cache_creation_1h_cost`), 5m at 1.25×. Collapsing them caused systematic under-counting (~37%) on 1h-cache-heavy sessions.
 - `UPDATE files SET mtime_ns = 0` forces a cold re-reconcile on first command after upgrade so existing sessions re-price with the split.
 
-**v4 (2026-05-05)** — thrash detection metadata: `session_rollups.thrash_score`, `thrash_score_version`, `escalation_event` JSON; `session_signals` table.
+**v4 (2026-05-05)** — thrash detection metadata: `session_rollups.thrash_score`, `thrash_score_version`, `escalation_event` JSON; `session_signals` table with one row per session and signal type (count + evidence JSON). `thrash_score_version` records the `thrash.SIGNAL_VERSION` that produced the score. None of these take part in the bucket-attribution invariant. `UPDATE files SET mtime_ns = 0` forces a cold re-reconcile so existing sessions get their signals.
 
 **v3 (2026-05-02)** — added:
 

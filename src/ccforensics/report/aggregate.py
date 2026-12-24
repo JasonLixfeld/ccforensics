@@ -290,13 +290,6 @@ def _aggregate_cache_metrics(
     model: str | None,
     pricing_data: dict[str, Any] | None,
 ) -> tuple[int, int, float, float, int]:
-    """Cache token totals + cost-derived metrics over the same scope as
-    ``query_aggregate``. Joins ``messages`` to ``session_summaries`` for the
-    date / project filters and re-applies the ``--model`` filter when set,
-    so the metrics line up with whichever rows the table already shows.
-    Excludes ``model IS NULL`` (infrastructure rows) and Claude Code's
-    ``<...>`` placeholders because neither names a real model.
-    """
     params = _filter_params(since, until, project, model)
     sql = """
         SELECT m.model,
