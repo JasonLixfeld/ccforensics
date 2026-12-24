@@ -265,9 +265,9 @@ def test_aggregate_group_by_day_uses_last_active(tmp_path: Path, pricing_data: d
 # ---------- aggregate: --group-by model & --model filter ----------
 
 
-def test_aggregate_group_by_model_returns_row_per_model(tmp_path: Path, pricing_data: dict) -> None:
-    """One row per distinct ``messages.model``, dearest first and then by name
-    (NULL models are non-billable infrastructure rows and must not show up)."""
+def test_aggregate_group_by_model_orders_by_cost_then_name(
+    tmp_path: Path, pricing_data: dict
+) -> None:
     proj = tmp_path / "projects"
     _make_session(proj, "s-1", model="b-unpriced")
     _make_session(proj, "s-2", model="a-unpriced")
