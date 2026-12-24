@@ -164,7 +164,7 @@ def query_plugins(
                 last_seen=slot.last_seen,
             )
         )
-    out.sort(key=lambda r: -r.total_cost_usd)
+    out.sort(key=lambda r: (-r.total_cost_usd, r.plugin))
     return out
 
 

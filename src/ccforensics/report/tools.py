@@ -78,7 +78,7 @@ WHERE m.session_id IN (SELECT value FROM json_each(:session_ids))
 GROUP BY tk.group_key, tk.group_kind
 ORDER BY CASE :sort WHEN 'isolated_cost' THEN isolated_cost_usd
                     WHEN 'invocations' THEN invocations
-                    ELSE shared_exposure_usd END DESC
+                    ELSE shared_exposure_usd END DESC, group_key
 LIMIT :top
 """
     rows = conn.execute(

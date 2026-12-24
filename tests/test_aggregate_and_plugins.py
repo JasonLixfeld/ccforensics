@@ -137,11 +137,15 @@ def test_aggregate_group_none_sums_all(tmp_path: Path, pricing_data: dict) -> No
     assert rows[0].total_cost_usd > 0
 
 
-def test_aggregate_group_by_project(tmp_path: Path, pricing_data: dict) -> None:
+def test_aggregate_group_by_project(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pricing_data: dict
+) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
     proj = tmp_path / "projects"
-    _make_session(proj, "s1", cwd="/home/proj-a")
-    _make_session(proj, "s2", cwd="/home/proj-a")
+    _make_session(proj, "s1", cwd="/home/proj-c")
+    _make_session(proj, "s2", cwd="/home/proj-c")
     _make_session(proj, "s3", cwd="/home/proj-b")
+    _make_session(proj, "s4", cwd="/home/proj-a")
 
     db = tmp_path / "idx.sqlite"
     conn = open_connection(db)
@@ -149,9 +153,11 @@ def test_aggregate_group_by_project(tmp_path: Path, pricing_data: dict) -> None:
     reconcile_projects_dir(conn, proj, pricing_data)
 
     rows = query_aggregate(conn, group_by="project")
-    keys = {r.group_key: r.session_count for r in rows}
-    assert keys.get("/home/proj-a") == 2
-    assert keys.get("/home/proj-b") == 1
+    assert [(r.group_key, r.session_count) for r in rows] == [
+        ("/home/proj-c", 2),
+        ("/home/proj-a", 1),
+        ("/home/proj-b", 1),
+    ]
 
 
 @pytest.mark.parametrize("group_by", ["none", "project", "day", "plugin", "model"])
@@ -506,9 +512,13 @@ def test_aggregate_model_filter_rejects_plugin_group(tmp_path: Path, pricing_dat
 # ---------- plugins ----------
 
 
-def test_plugins_reports_main_and_subagent(tmp_path: Path, pricing_data: dict) -> None:
+def test_plugins_reports_main_and_subagent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pricing_data: dict
+) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
     proj = tmp_path / "projects"
-    _make_session(proj, "s1", subagent_type="Explore")
+    _make_session(proj, "s1", subagent_type="ghost")
+    _make_session(proj, "s2", subagent_type="Explore")
 
     db = tmp_path / "idx.sqlite"
     conn = open_connection(db)
@@ -516,10 +526,9 @@ def test_plugins_reports_main_and_subagent(tmp_path: Path, pricing_data: dict) -
     reconcile_projects_dir(conn, proj, pricing_data)
 
     rows = query_plugins(conn)
-    by_plugin = {r.plugin: r for r in rows}
-    assert "main" in by_plugin
-    assert "builtin" in by_plugin  # 'Explore' is a builtin
-    assert by_plugin["builtin"].most_used_agent_type == "Explore"
+    assert [r.plugin for r in rows] == ["main", "builtin", "unknown"]  # 'Explore' is a builtin
+    assert rows[1].total_cost_usd == rows[2].total_cost_usd
+    assert rows[1].most_used_agent_type == "Explore"
 
 
 @pytest.mark.parametrize(

@@ -184,7 +184,7 @@ def query_aggregate(
                AND (:until IS NULL OR ss.last_active_at <= :until)
                AND (:project IS NULL OR LOWER(IFNULL(ss.project_path,'')) LIKE :project)
           GROUP BY group_key
-          ORDER BY cost DESC
+          ORDER BY cost DESC, group_key
         """
         rows = conn.execute(sql, params).fetchall()
     elif group_by in _GROUP_TIME_FMT:

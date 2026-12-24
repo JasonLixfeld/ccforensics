@@ -197,7 +197,7 @@ def query_flagged_sessions(
             )
         )
 
-    out.sort(key=lambda s: _sort_key(s, sort), reverse=True)
+    out.sort(key=lambda s: (-_sort_key(s, sort), s.session_id))
     return out[:top]
 
 
