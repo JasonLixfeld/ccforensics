@@ -75,6 +75,8 @@ def _is_pure_hook_injection(text: str) -> bool:
 
 CURRENT_SCHEMA_VERSION = 8
 
+_FORCE_COLD_RECONCILE = "UPDATE files SET mtime_ns = 0"
+
 MIGRATIONS: list[list[str]] = [
     [
         """CREATE TABLE files (
@@ -193,6 +195,7 @@ MIGRATIONS: list[list[str]] = [
             cache_read     INTEGER NOT NULL,
             PRIMARY KEY (session_id, bucket_kind, bucket_name)
         )""",
+        "PRAGMA user_version = 1",
     ],
     # v1 → v2: rebuild ``subagent_spawns`` so its FK to ``messages.dedup_key``
     # is ``ON DELETE SET NULL`` instead of the default NO ACTION. Existing
@@ -222,11 +225,8 @@ MIGRATIONS: list[list[str]] = [
         "DROP TABLE _subagent_spawns_v1",
         "CREATE INDEX idx_spawns_session ON subagent_spawns(parent_session_id)",
         "CREATE INDEX idx_spawns_type ON subagent_spawns(subagent_type)",
+        "PRAGMA user_version = 2",
     ],
-    # v2 → v3: add messages.service_tier column and new message_tool_uses
-    # table (one row per tool_use block on an assistant message — the writer
-    # currently stores only the first). Trailing UPDATE forces cold backfill
-    # on next reconcile so existing data populates.
     [
         "ALTER TABLE messages ADD COLUMN service_tier TEXT",
         """CREATE TABLE message_tool_uses (
@@ -240,17 +240,9 @@ MIGRATIONS: list[list[str]] = [
         )""",
         "CREATE INDEX idx_mtu_tool_name ON message_tool_uses(tool_name)",
         "CREATE INDEX idx_mtu_mcp_server ON message_tool_uses(mcp_server) WHERE mcp_server IS NOT NULL",
-        "UPDATE files SET mtime_ns = 0",
+        _FORCE_COLD_RECONCILE,
+        "PRAGMA user_version = 3",
     ],
-    # v3 → v4: thrash detection metadata. Adds three columns to
-    # session_rollups (score, score_version, escalation_event JSON) plus a
-    # new session_signals table keyed by (session_id, signal_type) that
-    # holds per-signal counts + evidence JSON. ``thrash_score_version``
-    # tracks the SIGNAL_VERSION constant in ``thrash.py`` so threshold or
-    # weight changes invalidate prior scores. None of these participate
-    # in the bucket-attribution invariant; they are pure metadata. The
-    # trailing UPDATE forces cold backfill so existing sessions get
-    # signals populated on the next reconcile.
     [
         "ALTER TABLE session_rollups ADD COLUMN thrash_score REAL",
         "ALTER TABLE session_rollups ADD COLUMN thrash_score_version INTEGER",
@@ -264,25 +256,15 @@ MIGRATIONS: list[list[str]] = [
             PRIMARY KEY (session_id, signal_type)
         )""",
         "CREATE INDEX idx_signals_session ON session_signals(session_id)",
-        "UPDATE files SET mtime_ns = 0",
+        _FORCE_COLD_RECONCILE,
+        "PRAGMA user_version = 4",
     ],
-    # v4 → v5: per-TTL cache-creation token split + speed capture.
-    # ``cache_creation_1h`` / ``cache_creation_5m`` populate from
-    # ``usage.cache_creation.ephemeral_*_input_tokens`` (emitted by Claude
-    # Code when ``ENABLE_PROMPT_CACHING_1H`` is active — default on Max
-    # since 2.1.108). 1h tokens price at 2.0x input vs 5m at 1.25x —
-    # collapsing them caused systematic under-counting on 1h-cache-heavy
-    # sessions. ``speed`` captures the ``usage.speed`` field (``standard``
-    # or ``fast``) as a precursor to fast-mode pricing. The legacy
-    # ``cache_creation`` column stays as the total for back-compat; new
-    # rows fill the split, old rows leave it NULL (cost recomputes from
-    # total at 5m rate to preserve prior semantics). Trailing UPDATE
-    # forces cold backfill so existing sessions re-price with the split.
     [
         "ALTER TABLE messages ADD COLUMN cache_creation_1h INTEGER",
         "ALTER TABLE messages ADD COLUMN cache_creation_5m INTEGER",
         "ALTER TABLE messages ADD COLUMN speed TEXT",
-        "UPDATE files SET mtime_ns = 0",
+        _FORCE_COLD_RECONCILE,
+        "PRAGMA user_version = 5",
     ],
     # v5 → v6: dynamic-workflow attribution. Workflow-tool agents live at
     # ``<enc>/<sess>/subagents/workflows/wf_<id>/agent-<hex>.jsonl`` — two
@@ -298,7 +280,8 @@ MIGRATIONS: list[list[str]] = [
         "DELETE FROM skill_activations WHERE session_id LIKE 'agent-%' OR session_id = 'journal'",
         "DELETE FROM messages WHERE session_id LIKE 'agent-%' OR session_id = 'journal'",
         "DELETE FROM files WHERE path LIKE '%/subagents/workflows/%'",
-        "UPDATE files SET mtime_ns = 0",
+        _FORCE_COLD_RECONCILE,
+        "PRAGMA user_version = 6",
     ],
     # v6 → v7: nested (depth-3+) subagent attribution. A subagent that spawns
     # its own subagent writes the child *flat* into ``<sess>/subagents/``, so
@@ -312,25 +295,13 @@ MIGRATIONS: list[list[str]] = [
         "ALTER TABLE subagent_spawns ADD COLUMN parent_agent_id TEXT",
         "ALTER TABLE subagent_spawns ADD COLUMN spawn_depth INTEGER",
         "CREATE INDEX idx_spawns_parent_agent ON subagent_spawns(parent_agent_id)",
-        "UPDATE files SET mtime_ns = 0",
+        _FORCE_COLD_RECONCILE,
+        "PRAGMA user_version = 7",
     ],
-    # v7 → v8: track a subagent's ``agent-<hex>.meta.json`` sidecar's own
-    # ``(mtime_ns, size)`` so incremental reconcile notices when it changes
-    # independently of the paired ``.jsonl`` (e.g. ``parentAgentId`` is added
-    # or corrected after the transcript has already stabilized). Before this,
-    # ``_row_is_unchanged`` only ever looked at the ``.jsonl``'s own stat, so a
-    # sidecar-only edit was invisible to the walk forever — the file's
-    # (mtime_ns, size) never changes again, so it keeps getting skipped.
-    #
-    # No trailing ``UPDATE files SET mtime_ns = 0`` here: unlike prior
-    # migrations, this one doesn't need a corpus-wide cold reparse. Existing
-    # subagent rows get NULL in both new columns, which mismatches any real
-    # on-disk sidecar's stat — that mismatch alone is what makes the next
-    # walk re-run spawn discovery for exactly the subagent files that have a
-    # meta.json, without re-parsing every message in the corpus.
     [
         "ALTER TABLE files ADD COLUMN meta_mtime_ns INTEGER",
         "ALTER TABLE files ADD COLUMN meta_size INTEGER",
+        "PRAGMA user_version = 8",
     ],
 ]
 
@@ -353,7 +324,6 @@ def ensure_schema(conn: sqlite3.Connection) -> None:
     for target in range(current, CURRENT_SCHEMA_VERSION):
         for ddl in MIGRATIONS[target]:
             conn.execute(ddl)
-        conn.execute(f"PRAGMA user_version = {target + 1}")
     conn.commit()
 
 
@@ -1315,8 +1285,8 @@ class IndexStats:
 
 
 def collect_stats(conn: sqlite3.Connection, db_path: Path) -> IndexStats:
-    def count(table: str) -> int:
-        row = conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()
+    def count(query: str) -> int:
+        row = conn.execute(query).fetchone()
         return int(row[0])
 
     def distinct_sessions() -> int:
@@ -1329,11 +1299,11 @@ def collect_stats(conn: sqlite3.Connection, db_path: Path) -> IndexStats:
     size = db_path.stat().st_size if db_path.exists() else 0
 
     return IndexStats(
-        files=count("files"),
-        messages=count("messages"),
+        files=count("SELECT COUNT(*) FROM files"),
+        messages=count("SELECT COUNT(*) FROM messages"),
         sessions=distinct_sessions(),
-        subagent_spawns=count("subagent_spawns"),
-        skill_activations=count("skill_activations"),
+        subagent_spawns=count("SELECT COUNT(*) FROM subagent_spawns"),
+        skill_activations=count("SELECT COUNT(*) FROM skill_activations"),
         db_size_bytes=size,
         last_refresh=last_refresh,
     )

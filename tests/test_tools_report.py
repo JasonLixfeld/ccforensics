@@ -10,7 +10,7 @@ from typing import Any
 import pytest
 
 from ccforensics.index import ensure_schema, open_connection, reconcile_projects_dir
-from ccforensics.report.tools import query_tool_costs
+from ccforensics.report.tools import SortKey, query_tool_costs
 
 FIXTURES = Path(__file__).parent / "fixtures"
 
@@ -79,8 +79,9 @@ def _assistant(
     }
 
 
-def _build_corpus(tmp_path: Path, pricing_data: dict) -> tuple[Any, list[str]]:
-    """3 single-tool turns + 1 multi-tool turn. Returns (conn, [session_ids])."""
+def _build_corpus(
+    tmp_path: Path, pricing_data: dict, *, extra_reads: int = 0
+) -> tuple[Any, list[str]]:
     proj = tmp_path / "projects"
     enc = proj / "-home-test"
     sid = "sess-tools"
@@ -123,6 +124,17 @@ def _build_corpus(tmp_path: Path, pricing_data: dict) -> tuple[Any, list[str]]:
                     ("tu5", "mcp__stratplaybook__build"),
                 ],
             ),
+            *[
+                _assistant(
+                    f"x{i}",
+                    sid,
+                    "2026-04-22T10:00:05Z",
+                    msg_id=f"mx{i}",
+                    req_id=f"rx{i}",
+                    tools=[(f"tux{i}", "Read")],
+                )
+                for i in range(extra_reads)
+            ],
         ],
     )
     db = tmp_path / "i.sqlite"
@@ -191,8 +203,35 @@ def test_query_tool_costs_top_clamps(tmp_path: Path, pricing_data: dict) -> None
     assert len(rows) <= 2
 
 
-def test_query_tool_costs_sort_by_invocations(tmp_path: Path, pricing_data: dict) -> None:
+@pytest.mark.parametrize(
+    ("sort", "names"),
+    [
+        ("invocations", ["Read", "Edit", "stratplaybook"]),
+        ("isolated_cost", ["stratplaybook", "Read", "Edit"]),
+        ("shared_exposure", ["Edit", "stratplaybook", "Read"]),
+    ],
+)
+def test_query_tool_costs_sorts_by_column(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    pricing_data: dict,
+    sort: SortKey,
+    names: list[str],
+) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
+    conn, session_ids = _build_corpus(tmp_path, pricing_data, extra_reads=2)
+    conn.execute("UPDATE messages SET cost_usd=1 WHERE dedup_key='req:m3:r3'")
+    rows = query_tool_costs(conn, session_ids=session_ids, detail=False, top=50, sort=sort)
+    assert [r.group_key for r in rows] == names
+
+
+def test_query_tool_costs_keeps_to_session_scope(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pricing_data: dict[str, Any]
+) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
     conn, session_ids = _build_corpus(tmp_path, pricing_data)
+    conn.execute("UPDATE messages SET session_id='other' WHERE dedup_key='req:m2:r2'")
+    rows = query_tool_costs(conn, session_ids=["other"], detail=False, top=50, sort="invocations")
+    assert [r.group_key for r in rows] == ["Read"]
     rows = query_tool_costs(conn, session_ids=session_ids, detail=False, top=50, sort="invocations")
-    invocations = [r.invocations for r in rows]
-    assert invocations == sorted(invocations, reverse=True)
+    assert {r.group_key for r in rows} == {"Edit", "stratplaybook"}

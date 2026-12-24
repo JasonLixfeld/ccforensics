@@ -53,7 +53,7 @@ After the walk: `_reresolve_spawns_for_sessions` for every touched session whose
 
 ### Attribution model (`src/ccforensics/attribution.py`)
 
-The bucket decision is a single SQL CASE over `files.kind` and `subagent_spawns.parent_message_dedup_key`. **Hard invariant:** `sum(session_rollups.cost_usd) == sum(messages.cost_usd)` per session, tolerance `1e-6` — verified by `verify_invariant` and asserted in `test_attribution.py`. Don't add a code path that can route cost to more than one bucket or drop it entirely.
+The bucket decision is made in one place, the temp view `message_buckets`, by SQL CASE expressions over `files.kind`, `subagent_spawns.parent_message_dedup_key` and `subagent_spawns.subagent_type`. `ensure_message_buckets_view` creates the view on the connection, and both the session rollups and the `plugins` report read it. **Hard invariant:** `sum(session_rollups.cost_usd) == sum(messages.cost_usd)` per session, tolerance `1e-6` — verified by `verify_invariant` and asserted in `test_attribution.py`. Don't add a code path that can route cost to more than one bucket or drop it entirely.
 
 - `main`: primary session file.
 - `subagent:<type>`: subagent file **and** `subagent_spawns` has a resolved `parent_message_dedup_key` + `subagent_type`. Nested (depth-3+) subagents bucket by their **own** type, exactly like a direct spawn — nesting changes which transcript the parent call is looked up in, never which bucket the cost lands in, so the invariant is untouched.
@@ -63,13 +63,13 @@ The bucket decision is a single SQL CASE over `files.kind` and `subagent_spawns.
 
 ### Schema (current: v8)
 
-Migrations live in `index.py::MIGRATIONS` and are gated by `PRAGMA user_version`. `CURRENT_SCHEMA_VERSION` in the same file pins the active target.
+Migrations live in `index.py::MIGRATIONS` and are gated by `PRAGMA user_version`. Each migration ends with its own literal `PRAGMA user_version = N`, because `ensure_schema` only runs the statements and does not set the version itself. A migration that needs every transcript read again includes `_FORCE_COLD_RECONCILE`, which is `UPDATE files SET mtime_ns = 0`. `CURRENT_SCHEMA_VERSION` in the same file pins the active target.
 
 **v8 (2026-07-30)** — track the subagent `.meta.json` sidecar's own stat:
 
 - `files.meta_mtime_ns` / `files.meta_size` — nullable INTEGER, populated for `kind='subagent'` rows only. `_row_is_unchanged` only ever compared the `.jsonl`'s own `(mtime_ns, size)`, so a sidecar edited after its paired transcript had already stabilized (e.g. `parentAgentId` added or corrected post-hoc) was invisible to the walk forever — the `.jsonl` never changes again, so it kept getting skipped and the stale (or missing) parent linkage never healed.
 - The walk (`reconcile_projects_dir`) now checks both stats independently for `subagent` files: `.jsonl` unchanged + sidecar unchanged → skip as before; `.jsonl` unchanged but sidecar changed → skip the (expensive) full reparse, persist the new sidecar stat, and still re-run `_reconcile_spawn` so spawn discovery re-reads the corrected `meta.json`.
-- No trailing `UPDATE files SET mtime_ns = 0` — existing subagent rows get NULL in both new columns, which mismatches any real on-disk sidecar's stat and alone is enough to trigger a one-time spawn re-discovery for exactly the subagent files that have a `meta.json`, without a corpus-wide reparse.
+- No `UPDATE files SET mtime_ns = 0` — existing subagent rows get NULL in both new columns, which mismatches any real on-disk sidecar's stat and alone is enough to trigger a one-time spawn re-discovery for exactly the subagent files that have a `meta.json`, without a corpus-wide reparse.
 - Same release, separate bug: `_load_parent_entries_cached`'s bounded cache (keyed by parent path) could serve a stale parse to the post-walk `_reresolve_spawns_for_sessions` pass — if a nested child was walked while its parent subagent file was still incomplete on disk, the cache latched onto that incomplete snapshot, and nothing evicted it even after `reconcile_file` re-ingested the parent's newer content moments later in the same walk. Fixed by popping a path from `parent_cache` right after `reconcile_file` re-ingests it, so any later read (same walk or the post-walk pass) re-parses instead of reusing the earlier snapshot.
 
 **v7 (2026-07-30)** — nested (depth-3+) subagent attribution (spec: `docs/specs/2026-07-30-nested-subagent-attribution.md`):
@@ -79,26 +79,26 @@ Migrations live in `index.py::MIGRATIONS` and are gated by `PRAGMA user_version`
 - `SpawnMeta.parent_agent_id` → `index._spawn_parent_path` picks the parent transcript: sibling `agent-<parentAgentId>.jsonl` when nested, else the main session file. A workflow agent's nested child lives one tree over (parent under `subagents/workflows/wf_<id>/`), so the lookup falls back to an `rglob` under `subagents/`. A named-but-missing parent transcript warns and degrades to the old main-file scan.
 - New columns `subagent_spawns.parent_agent_id` / `spawn_depth`. Depth counts transcripts (main = 1, direct subagent = 2, nested = 3, …) and is computed by `attribution.backfill_spawn_depths` — a recursive CTE over the `parent_agent_id` chain, capped at `MAX_SPAWN_DEPTH` — **not** read from meta.json's `spawnDepth`, which Claude Code only writes on some spawn paths. A broken chain leaves `spawn_depth` NULL rather than guessing.
 - **Walk ordering:** nested children are siblings of their parent, so the sorted walk can reach a child before the parent's messages are indexed, and re-ingesting a *parent subagent* cascades its children's `parent_message_dedup_key` to NULL (`ON DELETE SET NULL`) while the child's own mtime is untouched. Both are handled by extending the post-walk `_reresolve_spawns_for_sessions` pass to sessions that contain nesting. One pass suffices at any depth — by then every file is indexed.
-- Trailing `UPDATE files SET mtime_ns = 0` forces a cold re-reconcile so existing transcripts re-resolve against the correct parent.
+- `UPDATE files SET mtime_ns = 0` forces a cold re-reconcile so existing transcripts re-resolve against the correct parent.
 
 **v6 (2026-06-08)** — dynamic-workflow attribution:
 
-- Workflow-tool agents (`<enc>/<sess>/subagents/workflows/wf_<id>/agent-<hex>.jsonl`) classify as `subagent` kind with the **orchestrator** session id (path `parents[3]`), via `_WORKFLOW_AGENT_RE` in `_classify_file` — not phantom `main` sessions named `agent-<hex>`. `discover_spawn(is_workflow=True)` matches the parent `Workflow` tool_use (nearest-before) and sets `subagent_type = "workflow:<name>"` from `_workflow_name` (input `name` → `scriptPath` stem → inline `meta.name` → `wf_<id>` fallback), **ignoring** the per-agent `meta.agentType` (which can be `Explore`, `workflow-subagent`, …). One `Workflow` call → N agents share one `parent_message_dedup_key`. `journal.jsonl` is skipped in the reconcile walk. `attribution.py` renders a first-class `workflow:<name>` bucket (`BucketKind.WORKFLOW`). The migration purges pre-existing `agent-<hex>`/`journal` phantom sessions (across messages/rollups/summaries/signals/skill_activations) and cold-reconciles. Known limit: a workflow launched from inside a subagent file may not resolve a parent → `unattributed`.
+- Workflow-tool agents (`<enc>/<sess>/subagents/workflows/wf_<id>/agent-<hex>.jsonl`) classify as `subagent` kind with the **orchestrator** session id (path `parents[3]`), via `_WORKFLOW_AGENT_RE` in `_classify_file` — not phantom `main` sessions named `agent-<hex>`. `discover_spawn(is_workflow=True)` matches the parent `Workflow` tool_use (nearest-before) and sets `subagent_type = "workflow:<name>"` from `_workflow_name` (input `name` → `scriptPath` stem → inline `meta.name` → `wf_<id>` fallback), **ignoring** the per-agent `meta.agentType` (which can be `Explore`, `workflow-subagent`, …). One `Workflow` call → N agents share one `parent_message_dedup_key`. `journal.jsonl` is skipped in the reconcile walk. The `message_buckets` view in `attribution.py` gives it a first-class `workflow:<name>` bucket (`bucket_kind = 'workflow'`). The migration purges pre-existing `agent-<hex>`/`journal` phantom sessions (across messages/rollups/summaries/signals/skill_activations) and cold-reconciles. Known limit: a workflow launched from inside a subagent file may not resolve a parent → `unattributed`.
 
 **v5 (2026-05-22)** — per-TTL cache-creation split + speed capture:
 
 - `messages.cache_creation_1h` / `messages.cache_creation_5m` — nullable INTEGER. Populated from `usage.cache_creation.ephemeral_*_input_tokens` (emitted by Claude Code 2.1.108+ when `ENABLE_PROMPT_CACHING_1H` is active — default on Max subscriptions). When both are NULL on a row, the legacy `messages.cache_creation` total is charged at the 5m rate for back-compat with older transcripts.
 - `messages.speed` — nullable TEXT, captured verbatim from `usage.speed`. Fast-mode pricing branch deferred (no rate in LiteLLM yet).
 - 1h tokens price at the 2.0× input rate (`ModelPrice.cache_creation_1h_cost`), 5m at 1.25×. Collapsing them caused systematic under-counting (~37%) on 1h-cache-heavy sessions.
-- Trailing `UPDATE files SET mtime_ns = 0` forces a cold re-reconcile on first command after upgrade so existing sessions re-price with the split.
+- `UPDATE files SET mtime_ns = 0` forces a cold re-reconcile on first command after upgrade so existing sessions re-price with the split.
 
-**v4 (2026-05-05)** — thrash detection metadata: `session_rollups.thrash_score`, `thrash_score_version`, `escalation_event` JSON; `session_signals` table.
+**v4 (2026-05-05)** — thrash detection metadata: `session_rollups.thrash_score`, `thrash_score_version`, `escalation_event` JSON; `session_signals` table with one row per session and signal type (count + evidence JSON). `thrash_score_version` records the `thrash.SIGNAL_VERSION` that produced the score. None of these take part in the bucket-attribution invariant. `UPDATE files SET mtime_ns = 0` forces a cold re-reconcile so existing sessions get their signals.
 
 **v3 (2026-05-02)** — added:
 
 - `messages.service_tier` — nullable TEXT, captured verbatim from `usage.service_tier`. No pricing branch yet — fast-mode pricing requires a verifiable real fast-mode session.
 - `message_tool_uses` table — keyed `(message_dedup_key, ordinal)` with FK `ON DELETE CASCADE` to `messages(dedup_key)`. One row per `tool_use` block on an assistant message; `mcp_server` column derived from `mcp__<server>__<rest>` pattern. `messages.tool_name`/`messages.tool_use_id` still latch onto the FIRST tool_use of the turn — load-bearing for `tree.discover_spawn`. Don't change that.
-- `UPDATE files SET mtime_ns = 0` at the end of the v3 migration forces a cold re-reconcile on first command after upgrade so the new column/table populate from existing transcripts.
+- `UPDATE files SET mtime_ns = 0` in the v3 migration forces a cold re-reconcile on first command after upgrade so the new column/table populate from existing transcripts.
 
 ### Reports layered on top of attribution
 
@@ -127,7 +127,7 @@ On collision the content-richest entry wins (`_dedup_preference`): `tool_use` bl
 - `attribution.py` — bucket SQL + invariant verifier.
 - `registry.py` — `~/.claude/plugins/cache/<market>/<plugin>/<version>/` scan; multiple versions collapse to highest semver; user-level artifacts from `~/.claude/{skills,agents}/`. `BUILTIN_AGENTS` is the frozenset of Claude Code's built-ins.
 - `skills.py` — activation detection via three channels (Skill tool call, Read of SKILL.md, SessionStart hook injection with frontmatter fallback). Anchored to full SKILL.md path so plugin vs. user-level name collisions don't confuse attribution.
-- `report/` — query + render modules (`session.py`, `session_list.py`, `aggregate.py`, `plugins.py`, `tools.py`, `resolver.py` for session-id prefix/path resolution, `_dates.py` for `Nd`/`YYYY-MM-DD`/`today`/`yesterday` parsing, `_cache.py` for cache-metrics arithmetic, `_format.py` for shared formatting + `human_count` / `render_cache_line` / `render_service_tier_line` shared between `session` and `aggregate`).
+- `report/` — query + render modules (`session.py`, `session_list.py`, `aggregate.py`, `plugins.py`, `tools.py`, `resolver.py` for session-id prefix/path resolution, `_dates.py` for `Nd`/`YYYY-MM-DD`/`today`/`yesterday` parsing, `_cache.py` for cache-metrics arithmetic, `_format.py` for shared formatting, the `--model` filter pattern `dashed_model_pattern` (shared by `aggregate` and `plugins`) + `human_count` / `render_cache_line` / `render_service_tier_line` shared between `session` and `aggregate`).
 - `cli.py` — click command tree. Every report command refreshes the index first by default (`--no-refresh` to skip), and `--json`/`--csv` are mutually exclusive.
 - `paths.py` — `~/.claude` + `platformdirs` path resolution; `encode_project_path` / `decode_project_dirname` (**decode is lossy** for paths containing `-`; prefer the `cwd` field from JSONL when available).
 

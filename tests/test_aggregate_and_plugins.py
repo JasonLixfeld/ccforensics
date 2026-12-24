@@ -10,6 +10,7 @@ import pytest
 from ccforensics.index import ensure_schema, open_connection, reconcile_projects_dir
 from ccforensics.report.aggregate import (
     AggregateReport,
+    GroupBy,
     query_aggregate,
     query_aggregate_report,
     render_aggregate_footer,
@@ -136,11 +137,15 @@ def test_aggregate_group_none_sums_all(tmp_path: Path, pricing_data: dict) -> No
     assert rows[0].total_cost_usd > 0
 
 
-def test_aggregate_group_by_project(tmp_path: Path, pricing_data: dict) -> None:
+def test_aggregate_group_by_project(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pricing_data: dict
+) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
     proj = tmp_path / "projects"
-    _make_session(proj, "s1", cwd="/home/proj-a")
-    _make_session(proj, "s2", cwd="/home/proj-a")
+    _make_session(proj, "s1", cwd="/home/proj-c")
+    _make_session(proj, "s2", cwd="/home/proj-c")
     _make_session(proj, "s3", cwd="/home/proj-b")
+    _make_session(proj, "s4", cwd="/home/proj-a")
 
     db = tmp_path / "idx.sqlite"
     conn = open_connection(db)
@@ -148,24 +153,50 @@ def test_aggregate_group_by_project(tmp_path: Path, pricing_data: dict) -> None:
     reconcile_projects_dir(conn, proj, pricing_data)
 
     rows = query_aggregate(conn, group_by="project")
-    keys = {r.group_key: r.session_count for r in rows}
-    assert keys.get("/home/proj-a") == 2
-    assert keys.get("/home/proj-b") == 1
+    assert [(r.group_key, r.session_count) for r in rows] == [
+        ("/home/proj-c", 2),
+        ("/home/proj-a", 1),
+        ("/home/proj-b", 1),
+    ]
 
 
-def test_aggregate_since_until_window(tmp_path: Path, pricing_data: dict) -> None:
+@pytest.mark.parametrize("group_by", ["none", "project", "day", "plugin", "model"])
+@pytest.mark.parametrize(
+    ("scope", "kept"),
+    [
+        ({"project": "proj-a"}, 1),
+        ({"until": datetime(2026, 4, 1, tzinfo=UTC)}, 1),
+        ({"since": datetime(2026, 4, 1, tzinfo=UTC)}, 2),
+    ],
+    ids=["project", "until", "since"],
+)
+def test_aggregate_report_keeps_to_scope(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    pricing_data: dict,
+    scope: dict[str, Any],
+    kept: int,
+    group_by: GroupBy,
+) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
     proj = tmp_path / "projects"
-    _make_session(proj, "s-old", ts="2026-03-01T10:00:00Z")
-    _make_session(proj, "s-new", ts="2026-04-22T10:00:00Z")
-
-    db = tmp_path / "idx.sqlite"
-    conn = open_connection(db)
+    for n, cwd, ts in [
+        (1, "/home/proj-a", "2026-03-01T10:00:00Z"),
+        (2, "/home/proj-b", "2026-04-22T10:00:00Z"),
+    ]:
+        reply = _assistant_with_cache_tier(
+            "u2", f"s{n}", ts, msg_id=f"m{n}", req_id="r", cache_read=n, service_tier=f"t{n}"
+        )
+        _write_jsonl(proj / "-p" / f"s{n}.jsonl", [_user_entry("u1", f"s{n}", ts, cwd=cwd), reply])
+    conn = open_connection(tmp_path / "i.sqlite")
     ensure_schema(conn)
     reconcile_projects_dir(conn, proj, pricing_data)
 
-    since = datetime(2026, 4, 1, tzinfo=UTC)
-    rows = query_aggregate(conn, since=since, group_by="none")
-    assert rows[0].session_count == 1
+    report = query_aggregate_report(conn, group_by=group_by, **scope)
+
+    assert sum(r.cache_read for r in report.rows) == kept
+    assert report.cache_read_tokens == kept
+    assert report.service_tier_breakdown == {f"t{kept}": 1}
 
 
 def test_aggregate_group_by_plugin_classifies(tmp_path: Path, pricing_data: dict) -> None:
@@ -193,6 +224,44 @@ def test_aggregate_group_by_plugin_classifies(tmp_path: Path, pricing_data: dict
     assert "main" in keys
 
 
+@pytest.mark.parametrize(
+    ("since", "total"),
+    [(None, 0.1 + 0.2 + 0.3), (datetime(1970, 1, 1, tzinfo=UTC), 0.3 + 0.2 + 0.1)],
+    ids=["unfiltered-sums-by-session-id", "filtered-sums-by-insertion"],
+)
+def test_aggregate_group_by_plugin_orders_cost_ties(
+    tmp_path: Path, since: datetime | None, total: float
+) -> None:
+    conn = open_connection(tmp_path / "idx.sqlite")
+    ensure_schema(conn)
+    for sid, tied, tied_cost, cost in [
+        ("c", "main", 0.5, 0.3),
+        ("b", "auto-compact", 1.0, 0.2),
+        ("a", "main", 0.5, 0.1),
+    ]:
+        conn.execute(
+            "INSERT INTO session_summaries"
+            " (session_id, started_at, last_active_at, duration_s, turn_count)"
+            " VALUES (?, 1, 1, 0, 1)",
+            (sid,),
+        )
+        conn.executemany(
+            "INSERT INTO session_rollups"
+            " (session_id, bucket_kind, bucket_name, cost_usd, input_tokens,"
+            " output_tokens, cache_create, cache_read)"
+            " VALUES (?, ?, ?, ?, 0, 0, 0, 0)",
+            [(sid, tied, tied, tied_cost), (sid, "unattributed", "unattributed", cost)],
+        )
+
+    rows = query_aggregate(conn, since=since, group_by="plugin")
+
+    assert [(r.group_key, r.total_cost_usd) for r in rows] == [
+        ("auto-compact", 1.0),
+        ("main", 1.0),
+        ("unattributed", total),
+    ]
+
+
 def test_aggregate_group_by_day_uses_last_active(tmp_path: Path, pricing_data: dict) -> None:
     proj = tmp_path / "projects"
     _make_session(proj, "a", ts="2026-04-22T10:00:00Z")
@@ -213,10 +282,13 @@ def test_aggregate_group_by_day_uses_last_active(tmp_path: Path, pricing_data: d
 # ---------- aggregate: --group-by model & --model filter ----------
 
 
-def test_aggregate_group_by_model_returns_row_per_model(tmp_path: Path, pricing_data: dict) -> None:
-    """One row per distinct ``messages.model`` (NULL models are
-    non-billable infrastructure rows and must not show up)."""
+def test_aggregate_group_by_model_orders_by_cost_then_name(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pricing_data: dict
+) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
     proj = tmp_path / "projects"
+    _make_session(proj, "s-1", model="b-unpriced")
+    _make_session(proj, "s-2", model="a-unpriced")
     _make_session(proj, "s-sonnet", model="claude-sonnet-4-5-20250929")
     _make_session(proj, "s-opus", model="claude-opus-4-7")
 
@@ -226,12 +298,12 @@ def test_aggregate_group_by_model_returns_row_per_model(tmp_path: Path, pricing_
     reconcile_projects_dir(conn, proj, pricing_data)
 
     rows = query_aggregate(conn, group_by="model")
-    keys = {r.group_key for r in rows}
-    assert "claude-sonnet-4-5-20250929" in keys
-    assert "claude-opus-4-7" in keys
-    # No NULL / '<none>' row leaks into the output.
-    assert "<none>" not in keys
-    assert None not in keys
+    assert [r.group_key for r in rows] == [
+        "claude-opus-4-7",
+        "claude-sonnet-4-5-20250929",
+        "a-unpriced",
+        "b-unpriced",
+    ]
 
 
 def test_aggregate_model_filter_restricts_cost_to_matching_messages(
@@ -440,9 +512,13 @@ def test_aggregate_model_filter_rejects_plugin_group(tmp_path: Path, pricing_dat
 # ---------- plugins ----------
 
 
-def test_plugins_reports_main_and_subagent(tmp_path: Path, pricing_data: dict) -> None:
+def test_plugins_reports_main_and_subagent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pricing_data: dict
+) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
     proj = tmp_path / "projects"
-    _make_session(proj, "s1", subagent_type="Explore")
+    _make_session(proj, "s1", subagent_type="ghost")
+    _make_session(proj, "s2", subagent_type="Explore")
 
     db = tmp_path / "idx.sqlite"
     conn = open_connection(db)
@@ -450,28 +526,47 @@ def test_plugins_reports_main_and_subagent(tmp_path: Path, pricing_data: dict) -
     reconcile_projects_dir(conn, proj, pricing_data)
 
     rows = query_plugins(conn)
-    by_plugin = {r.plugin: r for r in rows}
-    assert "main" in by_plugin
-    assert "builtin" in by_plugin  # 'Explore' is a builtin
-    assert by_plugin["builtin"].most_used_agent_type == "Explore"
+    assert [r.plugin for r in rows] == ["main", "builtin", "unknown"]
+    assert rows[1].total_cost_usd == rows[2].total_cost_usd
+    assert rows[1].most_used_agent_type == "Explore"
 
 
-def test_plugins_since_until_filters(tmp_path: Path, pricing_data: dict) -> None:
+@pytest.mark.parametrize(
+    ("scope", "skills"),
+    [
+        ({"until": datetime(2026, 4, 1, tzinfo=UTC)}, 1),
+        ({"since": datetime(2026, 4, 1, tzinfo=UTC)}, 2),
+    ],
+    ids=["until", "since"],
+)
+def test_plugins_since_until_filters(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    pricing_data: dict,
+    scope: dict[str, Any],
+    skills: int,
+) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
     proj = tmp_path / "projects"
-    _make_session(proj, "old", ts="2026-03-01T10:00:00Z")
-    _make_session(proj, "new", ts="2026-04-22T10:00:00Z")
+    _make_session(proj, "old", ts="2026-03-01T10:00:00Z", subagent_type="kit:agent")
+    _make_session(proj, "new", ts="2026-04-22T10:00:00Z", subagent_type="kit:agent")
 
     db = tmp_path / "idx.sqlite"
     conn = open_connection(db)
     ensure_schema(conn)
     reconcile_projects_dir(conn, proj, pricing_data)
+    conn.execute("INSERT INTO plugins (name, install_path) VALUES ('kit', '/fake')")
+    conn.executemany(
+        "INSERT INTO skill_activations"
+        " (session_id, skill_path, skill_name, plugin_name, source, activated_at)"
+        " VALUES (?, '/fake', 'lint', 'kit', 'skill-tool', 1)",
+        [("old",), ("new",), ("new",)],
+    )
 
-    since = datetime(2026, 4, 1, tzinfo=UTC)
-    rows = query_plugins(conn, since=since)
-    # 'main' should appear but with session_count == 1 (the newer session).
-    main_rollup = next((r for r in rows if r.plugin == "main"), None)
-    assert main_rollup is not None
-    assert main_rollup.session_count == 1
+    rows = query_plugins(conn, **scope)
+    by_plugin = {r.plugin: r for r in rows}
+    assert by_plugin["main"].session_count == 1
+    assert by_plugin["kit"].skill_count == skills
 
 
 def test_plugins_reports_top_model(tmp_path: Path, pricing_data: dict) -> None:
@@ -839,6 +934,43 @@ def test_aggregate_report_includes_cache_totals(tmp_path: Path, pricing_data: di
     # Rows from query_aggregate are intact in the envelope.
     assert len(report.rows) == 1
     assert report.rows[0].group_key == "(all)"
+
+
+def test_aggregate_report_cache_totals_exclude_placeholder_model(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pricing_data: dict[str, Any]
+) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
+    proj = tmp_path / "projects"
+    sid = "sess-placeholder"
+    ts = "2026-04-22T10:00:00Z"
+    _write_jsonl(
+        proj / "-home-test" / f"{sid}.jsonl",
+        [
+            _user_entry("u1", sid, ts),
+            _assistant_with_cache_tier(
+                "u2", sid, ts, msg_id="m1", req_id="r1", cache_creation=20, cache_read=80
+            ),
+            _assistant_with_cache_tier(
+                "u3",
+                sid,
+                ts,
+                msg_id="m2",
+                req_id="r2",
+                model="<synthetic>",
+                cache_creation=1000,
+                cache_read=4000,
+            ),
+        ],
+    )
+    conn = open_connection(tmp_path / "i.sqlite")
+    ensure_schema(conn)
+    reconcile_projects_dir(conn, proj, pricing_data)
+
+    report = query_aggregate_report(conn, pricing_data=pricing_data)
+
+    assert report.cache_creation_tokens == 20
+    assert report.cache_read_tokens == 80
+    assert report.cache_excluded_unknown_models == 0
 
 
 def test_aggregate_report_service_tier_breakdown(tmp_path: Path, pricing_data: dict) -> None:

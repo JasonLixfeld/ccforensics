@@ -17,17 +17,12 @@ It's an orthogonal slicing of the same cost data.
 
 from __future__ import annotations
 
+import json
 import sqlite3
 from dataclasses import dataclass
-from typing import Any, Literal
+from typing import Any, Literal, get_args
 
 SortKey = Literal["isolated_cost", "invocations", "shared_exposure"]
-
-_SORT_TO_SQL = {
-    "isolated_cost": "isolated_cost_usd DESC",
-    "invocations": "invocations DESC",
-    "shared_exposure": "shared_exposure_usd DESC",
-}
 
 
 @dataclass(frozen=True)
@@ -51,18 +46,10 @@ def query_tool_costs(
 ) -> list[ToolRow]:
     if not session_ids:
         return []
-    if sort not in _SORT_TO_SQL:
+    if sort not in get_args(SortKey):
         raise ValueError(f"invalid sort key: {sort!r}")
 
-    group_key_expr = "mtu.tool_name" if detail else "COALESCE(mtu.mcp_server, mtu.tool_name)"
-    group_kind_expr = (
-        "CASE WHEN mtu.mcp_server IS NOT NULL THEN 'mcp_tool' ELSE 'native' END"
-        if detail
-        else "CASE WHEN mtu.mcp_server IS NOT NULL THEN 'mcp_server' ELSE 'native' END"
-    )
-
-    placeholders = ",".join("?" * len(session_ids))
-    sql = f"""
+    sql = """
 WITH per_message_tool_count AS (
   SELECT message_dedup_key, COUNT(*) AS n_tools
   FROM message_tool_uses
@@ -71,8 +58,9 @@ WITH per_message_tool_count AS (
 tool_keys AS (
   SELECT
     mtu.message_dedup_key,
-    {group_key_expr} AS group_key,
-    {group_kind_expr} AS group_kind
+    CASE WHEN :detail THEN mtu.tool_name ELSE COALESCE(mtu.mcp_server, mtu.tool_name) END AS group_key,
+    CASE WHEN mtu.mcp_server IS NULL THEN 'native'
+         WHEN :detail THEN 'mcp_tool' ELSE 'mcp_server' END AS group_kind
   FROM message_tool_uses mtu
 )
 SELECT
@@ -86,12 +74,17 @@ SELECT
 FROM tool_keys tk
 JOIN per_message_tool_count pmtc USING (message_dedup_key)
 JOIN messages m ON m.dedup_key = tk.message_dedup_key
-WHERE m.session_id IN ({placeholders})
+WHERE m.session_id IN (SELECT value FROM json_each(:session_ids))
 GROUP BY tk.group_key, tk.group_kind
-ORDER BY {_SORT_TO_SQL[sort]}
-LIMIT ?
+ORDER BY CASE :sort WHEN 'isolated_cost' THEN isolated_cost_usd
+                    WHEN 'invocations' THEN invocations
+                    ELSE shared_exposure_usd END DESC, group_key
+LIMIT :top
 """
-    rows = conn.execute(sql, (*session_ids, top)).fetchall()
+    rows = conn.execute(
+        sql,
+        {"session_ids": json.dumps(session_ids), "detail": detail, "sort": sort, "top": top},
+    ).fetchall()
     return [
         ToolRow(
             group_key=r[0],

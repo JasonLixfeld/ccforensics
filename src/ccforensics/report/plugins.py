@@ -9,13 +9,13 @@ from datetime import UTC, datetime
 from rich import box
 from rich.table import Table
 
-from ..attribution import _BUCKET_KIND_EXPR, _BUCKET_NAME_EXPR
+from ..attribution import ensure_message_buckets_view
 from ..registry import (
     classify_agent_source,
     load_plugin_names,
     load_user_level_agent_names,
 )
-from ._format import format_cost
+from ._format import dashed_model_pattern, format_cost
 
 
 @dataclass
@@ -31,18 +31,6 @@ class PluginRollup:
     model_count: int
     first_seen: int | None
     last_seen: int | None
-
-
-def _base_filters(since: datetime | None, until: datetime | None) -> tuple[list[str], list[object]]:
-    where: list[str] = []
-    params: list[object] = []
-    if since:
-        where.append("ss.last_active_at >= ?")
-        params.append(int(since.timestamp()))
-    if until:
-        where.append("ss.last_active_at <= ?")
-        params.append(int(until.timestamp()))
-    return where, params
 
 
 @dataclass
@@ -71,39 +59,31 @@ def query_plugins(
     unfiltered because skill activations have no model dimension and the
     activation count is conceptually orthogonal to billable model cost.
     """
-    where, params = _base_filters(since, until)
-    # Exclude NULL models (infrastructure rows: queue-operation, progress,
-    # system) and Claude Code's ``<...>`` placeholders so the top-model
-    # ranking reflects real LLM calls only.
-    where.append("m.model IS NOT NULL")
-    where.append("m.model NOT LIKE '<%>'")
-    if model:
-        # Normalize ``.`` → ``-`` so ``opus-4.7`` matches the on-disk
-        # ``claude-opus-4-7`` model string. ``opus`` / ``haiku`` are
-        # unaffected since they have no dot to substitute.
-        where.append("LOWER(m.model) LIKE ?")
-        params.append(f"%{model.lower().replace('.', '-')}%")
-    where_sql = " WHERE " + " AND ".join(where)
+    params: dict[str, object] = {
+        "since": int(since.timestamp()) if since else None,
+        "until": int(until.timestamp()) if until else None,
+        "model": dashed_model_pattern(model) if model else None,
+    }
 
     plugins_known = load_plugin_names(conn)
     user_agents = load_user_level_agent_names(conn)
 
-    # One pass over messages → bucket → plugin source. The bucket CASE
-    # mirrors ``attribution._BUCKET_KIND_EXPR`` so the dollars on this
-    # report tie out to the per-session rollup ledger.
-    cost_sql = f"""
-        SELECT {_BUCKET_KIND_EXPR} AS bk,
-               {_BUCKET_NAME_EXPR} AS bn,
+    ensure_message_buckets_view(conn)
+    cost_sql = """
+        SELECT m.bucket_kind,
+               m.bucket_name,
                m.session_id,
                m.cost_usd,
                m.model,
                ss.started_at,
                ss.last_active_at
-          FROM messages m
-          JOIN files f ON f.path = m.file_path
-          LEFT JOIN subagent_spawns s ON s.child_file_path = f.path
+          FROM message_buckets m
           JOIN session_summaries ss ON ss.session_id = m.session_id
-         {where_sql}
+         WHERE (:since IS NULL OR ss.last_active_at >= :since)
+           AND (:until IS NULL OR ss.last_active_at <= :until)
+           AND m.model IS NOT NULL
+           AND m.model NOT LIKE '<%>'
+           AND (:model IS NULL OR LOWER(m.model) LIKE :model)
     """
     slots: dict[str, _Slot] = {}
     for row in conn.execute(cost_sql, params).fetchall():
@@ -138,22 +118,14 @@ def query_plugins(
     # opus messages may also have activated skills regardless of the cost
     # filter. Date window still applies via the join to session_summaries.
     skill_counts: dict[str, dict[str, int]] = {}
-    where_skill: list[str] = []
-    params_skill: list[object] = []
-    if since:
-        where_skill.append("ss.last_active_at >= ?")
-        params_skill.append(int(since.timestamp()))
-    if until:
-        where_skill.append("ss.last_active_at <= ?")
-        params_skill.append(int(until.timestamp()))
-    skill_where_sql = " AND " + " AND ".join(where_skill) if where_skill else ""
     for row in conn.execute(
-        f"""SELECT sa.plugin_name, sa.skill_name, COUNT(*)
+        """SELECT sa.plugin_name, sa.skill_name, COUNT(*)
               FROM skill_activations sa
               JOIN session_summaries ss ON ss.session_id = sa.session_id
-             WHERE 1=1 {skill_where_sql}
+             WHERE (:since IS NULL OR ss.last_active_at >= :since)
+               AND (:until IS NULL OR ss.last_active_at <= :until)
              GROUP BY sa.plugin_name, sa.skill_name""",
-        params_skill,
+        params,
     ).fetchall():
         plugin, skill, count = row
         key = plugin or "user-level"
@@ -192,7 +164,7 @@ def query_plugins(
                 last_seen=slot.last_seen,
             )
         )
-    out.sort(key=lambda r: -r.total_cost_usd)
+    out.sort(key=lambda r: (-r.total_cost_usd, r.plugin))
     return out
 
 

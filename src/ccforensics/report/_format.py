@@ -32,6 +32,10 @@ def format_cost(cost_usd: float | None) -> str:
     return f"${cost_usd:.2f}"
 
 
+def dashed_model_pattern(model: str) -> str:
+    return f"%{model.lower().replace('.', '-')}%"
+
+
 def human_count(n: int) -> str:
     """Compact integer formatting for the cache footer line.
 

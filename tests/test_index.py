@@ -17,7 +17,6 @@ def _apply_migrations_through(conn, target_version: int) -> None:
     for target in range(target_version):
         for ddl in MIGRATIONS[target]:
             conn.execute(ddl)
-        conn.execute(f"PRAGMA user_version = {target + 1}")
     conn.commit()
 
 

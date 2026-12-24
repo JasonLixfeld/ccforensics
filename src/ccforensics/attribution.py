@@ -4,39 +4,31 @@ from __future__ import annotations
 
 import logging
 import sqlite3
-from enum import StrEnum
 
 logger = logging.getLogger("ccforensics.attribution")
 
 
-class BucketKind(StrEnum):
-    MAIN = "main"
-    AUTO_COMPACT = "auto-compact"
-    SUBAGENT = "subagent"
-    WORKFLOW = "workflow"
-    UNATTRIBUTED = "unattributed"
-
-
-_BUCKET_KIND_EXPR = f"""
+_MESSAGE_BUCKETS_VIEW = """
+CREATE TEMP VIEW IF NOT EXISTS message_buckets AS
+SELECT
+    m.session_id, m.model, m.cost_usd, m.input_tokens, m.output_tokens,
+    m.cache_creation, m.cache_read,
     CASE
-        WHEN f.kind = 'main'         THEN '{BucketKind.MAIN}'
-        WHEN f.kind = 'auto-compact' THEN '{BucketKind.AUTO_COMPACT}'
+        WHEN f.kind = 'main'         THEN 'main'
+        WHEN f.kind = 'auto-compact' THEN 'auto-compact'
         WHEN f.kind = 'subagent'
              AND s.parent_message_dedup_key IS NOT NULL
              AND s.subagent_type LIKE 'workflow:%'
-            THEN '{BucketKind.WORKFLOW}'
+            THEN 'workflow'
         WHEN f.kind = 'subagent'
              AND s.parent_message_dedup_key IS NOT NULL
              AND s.subagent_type IS NOT NULL
-            THEN '{BucketKind.SUBAGENT}'
-        ELSE '{BucketKind.UNATTRIBUTED}'
-    END
-"""
-
-_BUCKET_NAME_EXPR = f"""
+            THEN 'subagent'
+        ELSE 'unattributed'
+    END AS bucket_kind,
     CASE
-        WHEN f.kind = 'main'         THEN '{BucketKind.MAIN}'
-        WHEN f.kind = 'auto-compact' THEN '{BucketKind.AUTO_COMPACT}'
+        WHEN f.kind = 'main'         THEN 'main'
+        WHEN f.kind = 'auto-compact' THEN 'auto-compact'
         WHEN f.kind = 'subagent'
              AND s.parent_message_dedup_key IS NOT NULL
              AND s.subagent_type LIKE 'workflow:%'
@@ -45,16 +37,24 @@ _BUCKET_NAME_EXPR = f"""
              AND s.parent_message_dedup_key IS NOT NULL
              AND s.subagent_type IS NOT NULL
             THEN s.subagent_type
-        ELSE '{BucketKind.UNATTRIBUTED}'
-    END
+        ELSE 'unattributed'
+    END AS bucket_name
+FROM messages m
+JOIN files f ON m.file_path = f.path
+LEFT JOIN subagent_spawns s ON f.path = s.child_file_path
 """
+
+
+def ensure_message_buckets_view(conn: sqlite3.Connection) -> None:
+    conn.execute(_MESSAGE_BUCKETS_VIEW)
 
 
 def recompute_session_rollups(conn: sqlite3.Connection, session_id: str) -> None:
     """Delete and re-insert one rollup row per (bucket_kind, bucket_name)."""
+    ensure_message_buckets_view(conn)
     conn.execute("DELETE FROM session_rollups WHERE session_id = ?", (session_id,))
     conn.execute(
-        f"""
+        """
         INSERT INTO session_rollups (
             session_id, bucket_kind, bucket_name,
             cost_usd, input_tokens, output_tokens,
@@ -62,18 +62,16 @@ def recompute_session_rollups(conn: sqlite3.Connection, session_id: str) -> None
         )
         SELECT
             m.session_id,
-            {_BUCKET_KIND_EXPR} AS bk,
-            {_BUCKET_NAME_EXPR} AS bn,
+            m.bucket_kind,
+            m.bucket_name,
             COALESCE(SUM(m.cost_usd), 0.0),
             COALESCE(SUM(m.input_tokens), 0),
             COALESCE(SUM(m.output_tokens), 0),
             COALESCE(SUM(m.cache_creation), 0),
             COALESCE(SUM(m.cache_read), 0)
-        FROM messages m
-        JOIN files f ON m.file_path = f.path
-        LEFT JOIN subagent_spawns s ON f.path = s.child_file_path
+        FROM message_buckets m
         WHERE m.session_id = ?
-        GROUP BY m.session_id, bk, bn
+        GROUP BY m.session_id, m.bucket_kind, m.bucket_name
         """,
         (session_id,),
     )

@@ -179,17 +179,16 @@ def test_query_caps_at_top(conn: Any) -> None:
 
 
 def test_query_sort_by_observed_cost(conn: Any) -> None:
-    for i, cost in enumerate([0.50, 5.00, 1.00]):
+    for sid, cost in [("s2", 1.00), ("s3", 5.00), ("s1", 1.00)]:
         _seed_session(
             conn,
-            f"s{i}",
+            sid,
             thrash_score=0.5,
             cost_usd=cost,
             signals=[("novelty_window", 8, {}), ("repeated_edit", 6, {})],
         )
     rows = query_flagged_sessions(conn, sort="observed_cost")
-    costs = [r.observed_cost_usd for r in rows]
-    assert costs == sorted(costs, reverse=True)
+    assert [r.session_id for r in rows] == ["s3", "s1", "s2"]
 
 
 def test_query_loads_signals_with_evidence(conn: Any) -> None:

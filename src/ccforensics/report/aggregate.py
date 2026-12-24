@@ -18,7 +18,12 @@ from ..registry import (
     load_user_level_agent_names,
 )
 from ._cache import CacheRow, cache_metrics
-from ._format import format_cost, render_cache_line, render_service_tier_line
+from ._format import (
+    dashed_model_pattern,
+    format_cost,
+    render_cache_line,
+    render_service_tier_line,
+)
 
 GroupBy = Literal["none", "project", "day", "week", "month", "plugin", "model"]
 
@@ -42,21 +47,15 @@ _GROUP_TIME_FMT: dict[str, str] = {
 }
 
 
-def _base_filters(
-    since: datetime | None, until: datetime | None, project: str | None
-) -> tuple[list[str], list[object]]:
-    where: list[str] = []
-    params: list[object] = []
-    if since:
-        where.append("ss.last_active_at >= ?")
-        params.append(int(since.timestamp()))
-    if until:
-        where.append("ss.last_active_at <= ?")
-        params.append(int(until.timestamp()))
-    if project:
-        where.append("LOWER(IFNULL(ss.project_path,'')) LIKE ?")
-        params.append(f"%{project.lower()}%")
-    return where, params
+def _filter_params(
+    since: datetime | None, until: datetime | None, project: str | None, model: str | None
+) -> dict[str, object]:
+    return {
+        "since": int(since.timestamp()) if since else None,
+        "until": int(until.timestamp()) if until else None,
+        "project": f"%{project.lower()}%" if project else None,
+        "model": dashed_model_pattern(model) if model else None,
+    }
 
 
 def _query_messages_aggregate(
@@ -66,8 +65,7 @@ def _query_messages_aggregate(
     until: datetime | None,
     project: str | None,
     model: str | None,
-    group_expr: str,
-    order_expr: str,
+    group_by: GroupBy,
 ) -> list[AggregateRow]:
     """Aggregate directly from ``messages`` joined to ``session_summaries``.
 
@@ -77,20 +75,14 @@ def _query_messages_aggregate(
     NULL ``model`` (infrastructure rows: queue-operation, progress, etc.) is
     excluded; those have $0 cost anyway.
     """
-    where, params = _base_filters(since, until, project)
-    # Exclude NULL (infrastructure rows — queue-operation, progress, system)
-    # and ``<...>`` placeholders (Claude Code writes e.g. ``<synthetic>`` on
-    # non-LLM-call assistant stubs — those aren't real models).
-    where.append("m.model IS NOT NULL")
-    where.append("m.model NOT LIKE '<%>'")
-    if model:
-        # Normalize ``.`` → ``-`` so ``opus-4.7`` matches the on-disk
-        # ``claude-opus-4-7`` model string. ``opus`` / ``haiku`` are
-        # unaffected since they have no dot to substitute.
-        where.append("LOWER(m.model) LIKE ?")
-        params.append(f"%{model.lower().replace('.', '-')}%")
-    sql = f"""
-        SELECT {group_expr} AS group_key,
+    params = _filter_params(since, until, project, model)
+    sql = """
+        SELECT CASE :group_by
+                   WHEN 'model' THEN m.model
+                   WHEN 'project' THEN COALESCE(ss.project_path, '<unknown>')
+                   WHEN 'none' THEN '(all)'
+                   ELSE strftime(:time_fmt, ss.last_active_at, 'unixepoch')
+               END AS group_key,
                COALESCE(SUM(m.cost_usd), 0) AS cost,
                COUNT(DISTINCT m.session_id) AS sessions,
                COALESCE(SUM(m.input_tokens), 0),
@@ -99,11 +91,17 @@ def _query_messages_aggregate(
                COALESCE(SUM(m.cache_read), 0)
           FROM messages m
           JOIN session_summaries ss ON ss.session_id = m.session_id
-         WHERE {" AND ".join(where)}
+         WHERE (:since IS NULL OR ss.last_active_at >= :since)
+           AND (:until IS NULL OR ss.last_active_at <= :until)
+           AND (:project IS NULL OR LOWER(IFNULL(ss.project_path,'')) LIKE :project)
+           AND m.model IS NOT NULL
+           AND m.model NOT LIKE '<%>'
+           AND (:model IS NULL OR LOWER(m.model) LIKE :model)
          GROUP BY group_key
-         ORDER BY {order_expr}
+         ORDER BY CASE WHEN :time_fmt IS NULL THEN cost END DESC, group_key
     """
-    rows = conn.execute(sql, params).fetchall()
+    time_fmt = _GROUP_TIME_FMT.get(group_by)
+    rows = conn.execute(sql, params | {"group_by": group_by, "time_fmt": time_fmt}).fetchall()
     return [
         AggregateRow(
             group_key=str(r[0]) if r[0] is not None else "(all)",
@@ -146,57 +144,17 @@ def query_aggregate(
             "model dimension"
         )
 
-    if group_by == "model":
+    if group_by == "model" or (
+        model is not None and group_by in ("none", "project", *_GROUP_TIME_FMT)
+    ):
         return _query_messages_aggregate(
-            conn,
-            since=since,
-            until=until,
-            project=project,
-            model=model,
-            group_expr="m.model",
-            order_expr="cost DESC",
+            conn, since=since, until=until, project=project, model=model, group_by=group_by
         )
-    if model is not None:
-        # Non-plugin group-by + model filter: route through messages with the
-        # appropriate group expression.
-        if group_by == "none":
-            return _query_messages_aggregate(
-                conn,
-                since=since,
-                until=until,
-                project=project,
-                model=model,
-                group_expr="'(all)'",
-                order_expr="cost DESC",
-            )
-        if group_by == "project":
-            return _query_messages_aggregate(
-                conn,
-                since=since,
-                until=until,
-                project=project,
-                model=model,
-                group_expr="COALESCE(ss.project_path, '<unknown>')",
-                order_expr="cost DESC",
-            )
-        if group_by in _GROUP_TIME_FMT:
-            fmt = _GROUP_TIME_FMT[group_by]
-            # Embed the strftime literal directly (safe — fixed whitelist).
-            return _query_messages_aggregate(
-                conn,
-                since=since,
-                until=until,
-                project=project,
-                model=model,
-                group_expr=f"strftime('{fmt}', ss.last_active_at, 'unixepoch')",
-                order_expr="group_key",
-            )
 
-    where, params = _base_filters(since, until, project)
-    where_sql = (" WHERE " + " AND ".join(where)) if where else ""
+    params = _filter_params(since, until, project, model)
 
     if group_by == "none":
-        sql = f"""
+        sql = """
             SELECT '(all)' AS group_key,
                    COALESCE(SUM(r.cost_usd), 0) AS cost,
                    COUNT(DISTINCT ss.session_id) AS sessions,
@@ -206,11 +164,13 @@ def query_aggregate(
                    COALESCE(SUM(r.cache_read), 0)
               FROM session_summaries ss
          LEFT JOIN session_rollups r ON r.session_id = ss.session_id
-            {where_sql}
+             WHERE (:since IS NULL OR ss.last_active_at >= :since)
+               AND (:until IS NULL OR ss.last_active_at <= :until)
+               AND (:project IS NULL OR LOWER(IFNULL(ss.project_path,'')) LIKE :project)
         """
         rows = conn.execute(sql, params).fetchall()
     elif group_by == "project":
-        sql = f"""
+        sql = """
             SELECT COALESCE(ss.project_path, '<unknown>') AS group_key,
                    COALESCE(SUM(r.cost_usd), 0) AS cost,
                    COUNT(DISTINCT ss.session_id) AS sessions,
@@ -220,15 +180,16 @@ def query_aggregate(
                    COALESCE(SUM(r.cache_read), 0)
               FROM session_summaries ss
          LEFT JOIN session_rollups r ON r.session_id = ss.session_id
-            {where_sql}
+             WHERE (:since IS NULL OR ss.last_active_at >= :since)
+               AND (:until IS NULL OR ss.last_active_at <= :until)
+               AND (:project IS NULL OR LOWER(IFNULL(ss.project_path,'')) LIKE :project)
           GROUP BY group_key
-          ORDER BY cost DESC
+          ORDER BY cost DESC, group_key
         """
         rows = conn.execute(sql, params).fetchall()
     elif group_by in _GROUP_TIME_FMT:
-        fmt = _GROUP_TIME_FMT[group_by]
-        sql = f"""
-            SELECT strftime(?, ss.last_active_at, 'unixepoch') AS group_key,
+        sql = """
+            SELECT strftime(:time_fmt, ss.last_active_at, 'unixepoch') AS group_key,
                    COALESCE(SUM(r.cost_usd), 0) AS cost,
                    COUNT(DISTINCT ss.session_id) AS sessions,
                    COALESCE(SUM(r.input_tokens), 0),
@@ -237,22 +198,28 @@ def query_aggregate(
                    COALESCE(SUM(r.cache_read), 0)
               FROM session_summaries ss
          LEFT JOIN session_rollups r ON r.session_id = ss.session_id
-            {where_sql}
+             WHERE (:since IS NULL OR ss.last_active_at >= :since)
+               AND (:until IS NULL OR ss.last_active_at <= :until)
+               AND (:project IS NULL OR LOWER(IFNULL(ss.project_path,'')) LIKE :project)
           GROUP BY group_key
           ORDER BY group_key
         """
-        rows = conn.execute(sql, [fmt, *params]).fetchall()
+        rows = conn.execute(sql, params | {"time_fmt": _GROUP_TIME_FMT[group_by]}).fetchall()
     elif group_by == "plugin":
         plugins = load_plugin_names(conn)
         user_agents = load_user_level_agent_names(conn)
-        sql = f"""
+        sql = """
             SELECT r.bucket_kind, r.bucket_name,
                    ss.session_id,
                    r.cost_usd, r.input_tokens, r.output_tokens,
                    r.cache_create, r.cache_read
               FROM session_summaries ss
          LEFT JOIN session_rollups r ON r.session_id = ss.session_id
-            {where_sql}
+             WHERE (:since IS NULL OR ss.last_active_at >= :since)
+               AND (:until IS NULL OR ss.last_active_at <= :until)
+               AND (:project IS NULL OR LOWER(IFNULL(ss.project_path,'')) LIKE :project)
+             ORDER BY CASE WHEN COALESCE(:since, :until, :project) IS NULL
+                           THEN ss.session_id END, ss.rowid, r.bucket_kind, r.bucket_name
         """
         buckets: dict[str, list[float | int]] = {}
         session_ids: dict[str, set[str]] = {}
@@ -278,7 +245,7 @@ def query_aggregate(
                 cache_create=int(totals[3]),
                 cache_read=int(totals[4]),
             )
-            for key, totals in sorted(buckets.items(), key=lambda kv: -float(kv[1][0]))
+            for key, totals in sorted(buckets.items(), key=lambda kv: (-float(kv[1][0]), kv[0]))
         ]
     else:
         raise ValueError(f"unknown group_by value: {group_by!r}")
@@ -323,21 +290,8 @@ def _aggregate_cache_metrics(
     model: str | None,
     pricing_data: dict[str, Any] | None,
 ) -> tuple[int, int, float, float, int]:
-    """Cache token totals + cost-derived metrics over the same scope as
-    ``query_aggregate``. Joins ``messages`` to ``session_summaries`` for the
-    date / project filters and re-applies the ``--model`` filter when set,
-    so the metrics line up with whichever rows the table already shows.
-    Excludes ``model IS NULL`` (infrastructure rows) and Claude Code's
-    ``<...>`` placeholders for the same reasons as the per-message
-    aggregation in ``_query_messages_aggregate``.
-    """
-    where, params = _base_filters(since, until, project)
-    where.append("m.model IS NOT NULL")
-    where.append("m.model NOT LIKE '<%>'")
-    if model:
-        where.append("LOWER(m.model) LIKE ?")
-        params.append(f"%{model.lower().replace('.', '-')}%")
-    sql = f"""
+    params = _filter_params(since, until, project, model)
+    sql = """
         SELECT m.model,
                COALESCE(SUM(m.input_tokens), 0),
                COALESCE(SUM(m.cache_creation), 0),
@@ -346,7 +300,12 @@ def _aggregate_cache_metrics(
                COALESCE(SUM(m.cache_creation_5m), 0)
           FROM messages m
           JOIN session_summaries ss ON ss.session_id = m.session_id
-         WHERE {" AND ".join(where)}
+         WHERE (:since IS NULL OR ss.last_active_at >= :since)
+           AND (:until IS NULL OR ss.last_active_at <= :until)
+           AND (:project IS NULL OR LOWER(IFNULL(ss.project_path,'')) LIKE :project)
+           AND m.model IS NOT NULL
+           AND m.model NOT LIKE '<%>'
+           AND (:model IS NULL OR LOWER(m.model) LIKE :model)
          GROUP BY m.model
     """
     rows_data = conn.execute(sql, params).fetchall()
@@ -391,18 +350,18 @@ def _aggregate_service_tier_breakdown(
     ``<...>`` placeholders for symmetry with ``_aggregate_cache_metrics``;
     those rows carry no real tier and would inflate the ``unknown`` count.
     """
-    where, params = _base_filters(since, until, project)
-    where.append("m.role='assistant'")
-    where.append("m.model IS NOT NULL")
-    where.append("m.model NOT LIKE '<%>'")
-    if model:
-        where.append("LOWER(m.model) LIKE ?")
-        params.append(f"%{model.lower().replace('.', '-')}%")
-    sql = f"""
+    params = _filter_params(since, until, project, model)
+    sql = """
         SELECT COALESCE(m.service_tier, 'unknown') AS tier, COUNT(*)
           FROM messages m
           JOIN session_summaries ss ON ss.session_id = m.session_id
-         WHERE {" AND ".join(where)}
+         WHERE m.role='assistant'
+           AND (:since IS NULL OR ss.last_active_at >= :since)
+           AND (:until IS NULL OR ss.last_active_at <= :until)
+           AND (:project IS NULL OR LOWER(IFNULL(ss.project_path,'')) LIKE :project)
+           AND m.model IS NOT NULL
+           AND m.model NOT LIKE '<%>'
+           AND (:model IS NULL OR LOWER(m.model) LIKE :model)
          GROUP BY tier
          ORDER BY tier
     """
